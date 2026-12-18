@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rekordbox USB Shuffle</title>
+<meta name="claude:search" content="A small tool that shuffles the track order of a playlist on a rekordbox-exported USB drive. You open the drive's export.pdb file, tap a playlist, press Shuffle, and save the file back to the drive. Phone-first single column with a dark deck-style look and a lime accent. Also known as a rekordbox playlist randomizer or CDJ USB playlist shuffler.">
+<style>
+:root{
+  --bg:oklch(0.97 0.004 260); --s1:oklch(1 0 0); --s2:oklch(0.94 0.006 260);
+  --tx:oklch(0.22 0.02 260); --mu:oklch(0.50 0.02 260);
+  --ac:oklch(0.72 0.19 135); --ac-tx:oklch(0.20 0.05 135); --bad:oklch(0.55 0.19 25);
+  --bd:rgb(0 0 0 / 0.12); --r:20px; --pad:6px;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:oklch(0.17 0.012 260); --s1:oklch(0.22 0.014 260); --s2:oklch(0.28 0.016 260);
+  --tx:oklch(0.95 0.005 260); --mu:oklch(0.72 0.015 260);
+  --ac:oklch(0.86 0.19 130); --ac-tx:oklch(0.20 0.05 130); --bad:oklch(0.75 0.15 25);
+  --bd:rgb(255 255 255 / 0.12);
+}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-text-size-adjust:100%}
+button{font:inherit;color:inherit;cursor:pointer}
+[hidden]{display:none!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+.app{max-width:560px;margin:0 auto;min-height:100dvh;display:flex;flex-direction:column;padding:20px 16px 0}
+.top{display:flex;align-items:center;gap:10px;margin-bottom:16px}
+.top h1{font-size:18px;font-weight:650;margin:0;letter-spacing:-0.01em;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.logo{width:26px;height:26px;flex:none;color:var(--ac)}
+.ghost{background:none;border:1px solid var(--bd);border-radius:999px;padding:6px 12px;font-size:14px}
+</style>
+<div class="app">
+<header class="top">
+  <button class="ghost" id="back" hidden aria-label="Back to playlists">&#8592; Playlists</button>
+  <svg class="logo" id="logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h3.5c5 0 6 10 11 10H21M3 17h3.5c1.6 0 2.8-1 3.8-2.4M21 7h-3.5c-1.6 0-2.8 1-3.8 2.4M18 4l3 3-3 3M18 14l3 3-3 3"/></svg>
+  <h1 id="title">Rekordbox USB Shuffle</h1>
+  <button class="ghost" id="reopen" hidden>Change file</button>
+</header>
+
+<style>
+.open{background:var(--s1);border:1px solid var(--bd);border-radius:var(--r);padding:22px}
+.open p{margin:0 0 14px;color:var(--mu)}
+.open p b{color:var(--tx);font-weight:600}
+.path{font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--s2);border-radius:calc(var(--r) - 22px + 12px);padding:10px 12px;margin:0 0 18px;overflow-wrap:anywhere}
+.big{display:block;width:100%;border:0;border-radius:14px;background:var(--ac);color:var(--ac-tx);font-weight:650;font-size:17px;padding:15px 18px;transition:transform .08s,filter .15s}
+.big:active{transform:scale(.98)} .big:disabled{filter:grayscale(1) opacity(.5)}
+.big.alt{background:none;border:1px solid var(--bd);color:var(--tx);margin-top:10px}
+.err{color:var(--bad);margin:14px 0 0;font-size:14px}
+.fine{font-size:13px;color:var(--mu);margin:16px 4px}
+</style>
+<section id="vOpen">
+  <div class="open">
+    <p><b>Plug in your USB</b>, then open the rekordbox database on it:</p>
+    <div class="path">USB &rsaquo; PIONEER &rsaquo; rekordbox &rsaquo; export.pdb</div>
+    <button class="big" id="last" hidden></button>
+    <button class="big" id="pick">Open export.pdb</button>
+    <input type="file" id="file" hidden>
+    <p class="err" id="openErr" hidden></p>
+  </div>
+  <p class="fine" id="modeNote"></p>
+</section>
+
+<style>
+.list{background:var(--s1);border:1px solid var(--bd);border-radius:var(--r);padding:var(--pad);margin-bottom:16px}
+.row{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:none;border:0;border-radius:calc(var(--r) - var(--pad));padding:12px}
+button.row:hover,button.row:active{background:var(--s2)}
+.row .nm{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .ct{color:var(--mu);font-size:13px;font-variant-numeric:tabular-nums;flex:none}
+.row .dot{width:8px;height:8px;border-radius:50%;background:var(--ac);flex:none}
+.folder{color:var(--mu);font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;padding:14px 12px 4px}
+.empty{color:var(--mu);padding:18px 12px;margin:0}
+</style>
+<section id="vList" hidden>
+  <div class="list" id="playlists"></div>
+</section>
+
+<style>
+.meta{color:var(--mu);font-size:14px;margin:-8px 2px 12px}
+.tracks{list-style:none;margin:0 0 16px;background:var(--s1);border:1px solid var(--bd);border-radius:var(--r);padding:var(--pad)}
+.tracks li{display:flex;gap:12px;align-items:baseline;padding:9px 12px;border-radius:calc(var(--r) - var(--pad))}
+.tracks li+li{box-shadow:0 -1px 0 var(--bd)}
+.tracks .n{color:var(--mu);font:13px ui-monospace,SFMono-Regular,Menlo,monospace;width:2.4em;text-align:right;flex:none}
+.tracks .t{min-width:0;flex:1}
+.tracks .t b{display:block;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tracks .t span{display:block;color:var(--mu);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tracks.flash li{animation:in .28s both}
+@keyframes in{from{opacity:0;transform:translateY(6px)}}
+.more{color:var(--mu);font-size:13px;justify-content:center}
+</style>
+<section id="vDetail" hidden>
+  <p class="meta" id="meta"></p>
+  <ol class="tracks" id="tracks"></ol>
+</section>
+
+<style>
+.dock{position:sticky;bottom:0;margin-top:auto;padding:12px 0 max(16px,env(safe-area-inset-bottom));background:linear-gradient(180deg in oklch,transparent,var(--bg) 28%)}
+.dock .rowb{display:flex;gap:10px}
+.dock .big{flex:1} .rowb+.rowb{margin-top:10px}
+.sec{flex:none;border:1px solid var(--bd);background:var(--s1);border-radius:14px;padding:0 16px;font-weight:550}
+.status{font-size:14px;color:var(--mu);margin:10px 2px 0;min-height:1.4em}
+.status.ok{color:var(--tx)} .status.bad{color:var(--bad)}
+.save{background:var(--tx);color:var(--bg)}
+</style>
+<footer class="dock" id="dock" hidden>
+  <div class="rowb" id="shuffleBar" hidden>
+    <button class="sec" id="undo" hidden>Undo</button>
+    <button class="big" id="shuffle">Shuffle</button>
+  </div>
+  <div class="rowb" id="saveBar" hidden>
+    <button class="big save" id="save">Save file</button>
+  </div>
+  <p class="status" id="status" role="status"></p>
+</footer>
+</div>
+
+<script id="core">
+/* ---- rekordbox export.pdb reader / in-place playlist shuffler ----
+   Only ever rewrites the 4-byte track id inside existing playlist-entry rows,
+   so file size, page layout and every other table stay byte-identical. */
+const RB = (() => {
+  const T_TRACKS = 0, T_ARTISTS = 2, T_TREE = 7, T_ENTRIES = 8, HEAP = 0x28;
+
+  function str(dv, o) {
+    const k = dv.getUint8(o);
+    const bytes = (s, n) => new Uint8Array(dv.buffer, dv.byteOffset + s, Math.max(0, n));
+    if (k & 1) return new TextDecoder('latin1').decode(bytes(o + 1, (k >> 1) - 1));
+    const len = dv.getUint16(o + 1, true) - 4;
+    if (k === 0x40) return new TextDecoder('latin1').decode(bytes(o + 4, len));
+    if (k === 0x90) return new TextDecoder('utf-16le').decode(bytes(o + 4, len));
+    return '';
+  }
+
+  // Calls fn(rowOffset) for every live row of one table.
+  function rows(dv, pageLen, table, fn) {
+    const seen = new Set();
+    let p = table.first;
+    while (p && !seen.has(p) && (p + 1) * pageLen <= dv.byteLength) {
+      seen.add(p);
+      const base = p * pageLen;
+      const type = dv.getUint32(base + 8, true), next = dv.getUint32(base + 12, true);
+      const flags = dv.getUint8(base + 0x1b);
+      if (type === table.type && !(flags & 0x40)) {
+        const packed = dv.getUint8(base + 0x18) | dv.getUint8(base + 0x19) << 8 | dv.getUint8(base + 0x1a) << 16;
+        const nOffsets = packed & 0x1fff;
+        const groups = nOffsets ? Math.floor((nOffsets - 1) / 16) + 1 : 0;
+        for (let g = 0; g < groups; g++) {
+          const gEnd = base + pageLen - g * 0x24;
+          const present = dv.getUint16(gEnd - 4, true);
+          for (let i = 0; i < 16; i++) {
+            if (!(present >> i & 1)) continue;
+            const off = dv.getUint16(gEnd - 6 - 2 * i, true);
+            const row = base + HEAP + off;
+            if (row + 12 <= base + pageLen) fn(row);
+          }
+        }
+      }
+      if (p === table.last) break;
+      p = next;
+    }
+  }
+
+  function parse(buf) {
+    const dv = new DataView(buf);
+    if (dv.byteLength < 0x1c) throw new Error('That file is too small to be a rekordbox database.');
+    const pageLen = dv.getUint32(4, true), nTables = dv.getUint32(8, true);
+    if (dv.getUint32(0, true) !== 0 || pageLen < 512 || pageLen > 65536 || nTables < 1 || nTables > 64 || dv.byteLength % pageLen)
+      throw new Error('This doesn\u2019t look like a rekordbox export.pdb file.');
+    const tables = {};
+    for (let i = 0; i < nTables; i++) {
+      const o = 0x1c + i * 16, type = dv.getUint32(o, true);
+      if (!(type in tables)) tables[type] = { type, first: dv.getUint32(o + 8, true), last: dv.getUint32(o + 12, true) };
+    }
+    if (!tables[T_TREE] || !tables[T_ENTRIES]) throw new Error('No playlist tables found in this file.');
+
+    const nodes = [];
+    rows(dv, pageLen, tables[T_TREE], r => {
+      try {
+        nodes.push({ parent: dv.getUint32(r, true), sort: dv.getUint32(r + 8, true), id: dv.getUint32(r + 12, true),
+          folder: dv.getUint32(r + 16, true) !== 0, name: str(dv, r + 20) });
+      } catch (e) {}
+    });
+
+    const entries = new Map();
+    rows(dv, pageLen, tables[T_ENTRIES], r => {
+      const pid = dv.getUint32(r + 8, true);
+      if (!entries.has(pid)) entries.set(pid, []);
+      entries.get(pid).push({ off: r, idx: dv.getUint32(r, true) });
+    });
+    for (const list of entries.values()) list.sort((a, b) => a.idx - b.idx);
+
+    const artists = new Map(), tracks = new Map();
+    try {
+      if (tables[T_ARTISTS]) rows(dv, pageLen, tables[T_ARTISTS], r => {
+        try {
+          const sub = dv.getUint16(r, true);
+          const o = sub & 4 ? dv.getUint16(r + 10, true) : dv.getUint8(r + 9);
+          artists.set(dv.getUint32(r + 4, true), str(dv, r + o));
+        } catch (e) {}
+      });
+      if (tables[T_TRACKS]) rows(dv, pageLen, tables[T_TRACKS], r => {
+        try {
+          const title = str(dv, r + dv.getUint16(r + 0x5e + 2 * 17, true));
+          tracks.set(dv.getUint32(r + 0x48, true), { title, artist: artists.get(dv.getUint32(r + 0x44, true)) || '' });
+        } catch (e) {}
+      });
+    } catch (e) {}
+
+    // depth-first order, folders first-class so the list mirrors rekordbox
+    const kids = new Map();
+    for (const n of nodes) { if (!kids.has(n.parent)) kids.set(n.parent, []); kids.get(n.parent).push(n); }
+    for (const l of kids.values()) l.sort((a, b) => a.sort - b.sort);
+    const ordered = [], walked = new Set();
+    (function walk(parent, depth) {
+      for (const n of kids.get(parent) || []) {
+        if (walked.has(n.id)) continue; walked.add(n.id);
+        ordered.push({ ...n, depth, count: n.folder ? 0 : (entries.get(n.id) || []).length });
+        if (n.folder) walk(n.id, depth + 1);
+      }
+    })(0, 0);
+    for (const n of nodes) if (!walked.has(n.id)) ordered.push({ ...n, depth: 0, count: n.folder ? 0 : (entries.get(n.id) || []).length });
+
+    return { dv, playlists: ordered, entries, tracks };
+  }
+
+  const order = (db, pid) => (db.entries.get(pid) || []).map(e => db.dv.getUint32(e.off + 4, true));
+
+  function setOrder(db, pid, ids) {
+    const list = db.entries.get(pid) || [];
+    if (ids.length !== list.length) throw new Error('Track count changed.');
+    list.forEach((e, i) => db.dv.setUint32(e.off + 4, ids[i], true));
+  }
+
+  function rand(n) { // unbiased integer in [0, n)
+    const a = new Uint32Array(1), lim = Math.floor(0x100000000 / n) * n;
+    do crypto.getRandomValues(a); while (a[0] >= lim);
+    return a[0] % n;
+  }
+
+  function shuffle(db, pid) {
+    const before = order(db, pid), ids = before.slice();
+    const distinct = new Set(ids).size > 1;
+    for (let tries = 0; tries < 8; tries++) {
+      for (let i = ids.length - 1; i > 0; i--) { const j = rand(i + 1); [ids[i], ids[j]] = [ids[j], ids[i]]; }
+      if (!distinct || ids.some((v, i) => v !== before[i])) break;
+    }
+    setOrder(db, pid, ids);
+    return before;
+  }
+
+  // Minimal store-only zip holding a single file.
+  function zip(name, data) {
+    let c, crc = ~0;
+    for (let i = 0; i < data.length; i++) { c = (crc ^ data[i]) & 0xff; for (let k = 0; k < 8; k++) c = c & 1 ? c >>> 1 ^ 0xEDB88320 : c >>> 1; crc = crc >>> 8 ^ c; }
+    crc = ~crc >>> 0;
+    const nm = new TextEncoder().encode(name), n = nm.length, L = data.length;
+    const out = new Uint8Array(30 + n + L + 46 + n + 22), v = new DataView(out.buffer);
+    const d = new Date(), time = d.getHours() << 11 | d.getMinutes() << 5 | d.getSeconds() >> 1,
+      date = (d.getFullYear() - 1980) << 9 | (d.getMonth() + 1) << 5 | d.getDate();
+    v.setUint32(0, 0x04034b50, true); v.setUint16(4, 20, true); v.setUint16(10, time, true); v.setUint16(12, date, true);
+    v.setUint32(14, crc, true); v.setUint32(18, L, true); v.setUint32(22, L, true); v.setUint16(26, n, true);
+    out.set(nm, 30); out.set(data, 30 + n);
+    const cd = 30 + n + L;
+    v.setUint32(cd, 0x02014b50, true); v.setUint16(cd + 4, 20, true); v.setUint16(cd + 6, 20, true);
+    v.setUint16(cd + 12, time, true); v.setUint16(cd + 14, date, true);
+    v.setUint32(cd + 16, crc, true); v.setUint32(cd + 20, L, true); v.setUint32(cd + 24, L, true); v.setUint16(cd + 28, n, true);
+    out.set(nm, cd + 46);
+    const eo = cd + 46 + n;
+    v.setUint32(eo, 0x06054b50, true); v.setUint16(eo + 8, 1, true); v.setUint16(eo + 10, 1, true);
+    v.setUint32(eo + 12, 46 + n, true); v.setUint32(eo + 16, cd, true);
+    return out;
+  }
+
+  return { parse, order, setOrder, shuffle, zip };
+})();
+</script>
+
+<script>
+const $ = id => document.getElementById(id);
+const framed = (() => { try { return self !== top; } catch (e) { return true; } })();
+const canInPlace = 'showOpenFilePicker' in window && !framed;
+let db = null, handle = null, fileName = 'export.pdb', current = null, downloads = null;
+const undo = new Map();      // playlist id -> order before the last shuffle
+const dirty = new Set();     // playlists changed since the last save (download mode)
+
+window.claude?.use?.('downloads').then(d => { downloads = d; }).catch(() => {});
+
+$('modeNote').textContent = canInPlace
+  ? 'Changes are written straight to the USB each time you shuffle. Eject the drive safely when you\u2019re done.'
+  : 'After shuffling you\u2019ll save a new copy of the file, then replace the old one on the USB with it.';
+
+function status(msg, kind) { const s = $('status'); s.textContent = msg || ''; s.className = 'status' + (kind ? ' ' + kind : ''); }
+
+// Remember the picked file between visits so reopening is a single tap.
+const idb = (mode, fn) => new Promise((res, rej) => {
+  const o = indexedDB.open('rbshuffle', 1);
+  o.onupgradeneeded = () => o.result.createObjectStore('kv');
+  o.onerror = () => rej(o.error);
+  o.onsuccess = () => { try { const tx = o.result.transaction('kv', mode), r = fn(tx.objectStore('kv')); tx.oncomplete = () => res(r.result); tx.onerror = () => rej(tx.error); } catch (e) { rej(e); } };
+});
+let saved = null;
+function offerLast(h) {
+  saved = h; $('last').hidden = !h; $('pick').classList.toggle('alt', !!h);
+  $('last').textContent = h ? 'Reopen ' + h.name : '';
+  $('pick').textContent = h ? 'Choose a different file' : 'Open export.pdb';
+}
+if (canInPlace) idb('readonly', s => s.get('handle')).then(h => h && offerLast(h)).catch(() => {});
+
+async function useHandle(h) {
+  let ok = true;
+  try { ok = (await h.requestPermission({ mode: 'readwrite' })) === 'granted'; } catch (e) {}
+  const file = await h.getFile();
+  handle = ok ? h : null;
+  if (ok) { idb('readwrite', s => s.put(h, 'handle')).catch(() => {}); offerLast(h); }
+  await load(file);
+  if (!ok && db) status('No permission to write to this file, so you\u2019ll save a copy instead.', 'bad');
+}
+
+$('last').onclick = async () => {
+  $('openErr').hidden = true;
+  try { await useHandle(saved); }
+  catch (e) {
+    offerLast(null); idb('readwrite', s => s.delete('handle')).catch(() => {});
+    $('openErr').textContent = 'Couldn\u2019t reopen that file. Is the USB plugged in? Pick it again.'; $('openErr').hidden = false;
+  }
+};
+$('pick').onclick = async () => {
+  $('openErr').hidden = true;
+  if (!canInPlace) return $('file').click();
+  try {
+    const [h] = await showOpenFilePicker({ multiple: false });
+    await useHandle(h);
+  } catch (e) { if (e.name !== 'AbortError') { handle = null; $('file').click(); } }
+};
+$('file').onchange = e => { handle = null; if (e.target.files[0]) load(e.target.files[0]); e.target.value = ''; };
+$('reopen').onclick = () => { show('open'); };
+
+async function load(file) {
+  try {
+    fileName = /\.pdb$/i.test(file.name) ? file.name : 'export.pdb';
+    db = RB.parse(await file.arrayBuffer());
+    undo.clear(); dirty.clear(); current = null;
+    renderList(); show('list');
+  } catch (e) {
+    db = null; show('open');
+    $('openErr').textContent = e.message || 'Could not read that file.'; $('openErr').hidden = false;
+  }
+}
+
+function show(view) {
+  $('vOpen').hidden = view !== 'open'; $('vList').hidden = view !== 'list'; $('vDetail').hidden = view !== 'detail';
+  $('back').hidden = view !== 'detail'; $('logo').style.display = view === 'detail' ? 'none' : '';
+  $('reopen').hidden = view !== 'list';
+  $('title').textContent = view === 'detail' ? current.name : view === 'list' ? 'Pick a playlist' : 'Rekordbox USB Shuffle';
+  $('dock').hidden = view === 'open';
+  $('shuffleBar').hidden = view !== 'detail';
+  $('saveBar').hidden = !(view !== 'open' && dirty.size && !handle);
+  if (view === 'list') status(dirty.size && !handle ? dirty.size + (dirty.size === 1 ? ' playlist' : ' playlists') + ' shuffled, not saved yet.' : '');
+  if (view !== 'open') scrollTo(0, 0);
+}
+
+function renderList() {
+  const box = $('playlists'); box.textContent = '';
+  const lists = db.playlists.filter(p => !p.folder);
+  if (!lists.length) { const p = document.createElement('p'); p.className = 'empty'; p.textContent = 'No playlists on this USB.'; box.append(p); return; }
+  for (const p of db.playlists) {
+    const el = document.createElement(p.folder ? 'div' : 'button');
+    el.style.paddingLeft = 12 + p.depth * 16 + 'px';
+    if (p.folder) { el.className = 'folder'; el.textContent = p.name; }
+    else {
+      el.className = 'row';
+      const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = p.name || 'Untitled';
+      const ct = document.createElement('span'); ct.className = 'ct'; ct.textContent = p.count + (p.count === 1 ? ' track' : ' tracks');
+      if (dirty.has(p.id) || (handle && undo.has(p.id))) { const d = document.createElement('span'); d.className = 'dot'; d.title = 'Shuffled'; el.append(d); }
+      el.append(nm, ct);
+      el.onclick = () => { current = p; renderTracks(false); show('detail'); status(''); };
+    }
+    box.append(el);
+  }
+}
+
+function renderTracks(flash) {
+  const ids = RB.order(db, current.id), ol = $('tracks'), MAX = 400;
+  $('meta').textContent = ids.length + (ids.length === 1 ? ' track' : ' tracks') + ' \u00b7 current order on the USB';
+  ol.textContent = '';
+  ids.slice(0, MAX).forEach((id, i) => {
+    const t = db.tracks.get(id), li = document.createElement('li');
+    const n = document.createElement('span'); n.className = 'n'; n.textContent = i + 1;
+    const w = document.createElement('div'); w.className = 't';
+    const b = document.createElement('b'); b.textContent = (t && t.title) || 'Track ' + id;
+    w.append(b);
+    if (t && t.artist) { const a = document.createElement('span'); a.textContent = t.artist; w.append(a); }
+    if (flash) li.style.animationDelay = Math.min(i, 14) * 18 + 'ms';
+    li.append(n, w); ol.append(li);
+  });
+  if (ids.length > MAX) { const li = document.createElement('li'); li.className = 'more'; li.textContent = '+ ' + (ids.length - MAX) + ' more'; ol.append(li); }
+  ol.classList.toggle('flash', !!flash);
+  $('shuffle').disabled = ids.length < 2;
+  $('shuffle').textContent = undo.has(current.id) ? 'Shuffle again' : 'Shuffle';
+  $('undo').hidden = !undo.has(current.id);
+}
+
+async function writeInPlace() {
+  const w = await handle.createWritable();
+  await w.write(new Uint8Array(db.dv.buffer)); await w.close();
+}
+
+async function apply(change, doneMsg) {
+  const pid = current.id, before = RB.order(db, pid);
+  change();
+  renderTracks(true);
+  if (!handle) { dirty.add(pid); $('saveBar').hidden = false; status(doneMsg + ' Tap Save file when you\u2019re done.', 'ok'); return; }
+  $('shuffle').disabled = true; status('Writing to USB\u2026');
+  try { await writeInPlace(); status(doneMsg + ' Saved to the USB.', 'ok'); }
+  catch (e) {
+    RB.setOrder(db, pid, before); undo.delete(pid); renderTracks(false);
+    status('Couldn\u2019t write to the USB (' + (e.message || e.name) + '). Nothing was changed. Go back, tap Change file and pick it again.', 'bad');
+  }
+  $('shuffle').disabled = RB.order(db, pid).length < 2;
+}
+
+$('shuffle').onclick = () => apply(() => { const b = RB.shuffle(db, current.id); if (!undo.has(current.id)) undo.set(current.id, b); }, 'Shuffled.');
+$('undo').onclick = () => apply(() => { RB.setOrder(db, current.id, undo.get(current.id)); undo.delete(current.id); }, 'Original order restored.');
+$('back').onclick = () => { renderList(); show('list'); };
+
+$('save').onclick = async () => {
+  const bytes = new Uint8Array(db.dv.buffer);
+  try {
+    if (downloads) {
+      await downloads.save({ filename: 'rekordbox-shuffled.zip', data: RB.zip('export.pdb', bytes) });
+      dirty.clear(); show('list');
+      status('Saved rekordbox-shuffled.zip. Unzip it, then move export.pdb into PIONEER \u203a rekordbox on the USB and choose Replace.', 'ok');
+    } else if (framed) {
+      status('Saving isn\u2019t available in this view. Open this page in a browser, or use the downloaded HTML file on a computer.', 'bad');
+    } else {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' })); a.download = fileName;
+      document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      dirty.clear(); show('list');
+      status('Downloaded ' + fileName + '. Move it into PIONEER \u203a rekordbox on the USB and choose Replace.', 'ok');
+    }
+  } catch (e) {
+    const c = e && e.code;
+    status(c === 'declined' ? 'Save cancelled. Your shuffles are still here.'
+      : c === 'host_unavailable' || c === 'unavailable' ? 'This app can\u2019t save files. Open the page in a browser to save.'
+      : 'Couldn\u2019t save (' + ((e && e.message) || c || 'unknown error') + ').', 'bad');
+  }
+};
+</script>
+</body>
+</html>
