@@ -49,15 +49,17 @@ button{font:inherit;color:inherit;cursor:pointer}
 .path{font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--s2);border-radius:calc(var(--r) - 22px + 12px);padding:10px 12px;margin:0 0 18px;overflow-wrap:anywhere}
 .big{display:block;width:100%;border:0;border-radius:14px;background:var(--ac);color:var(--ac-tx);font-weight:650;font-size:17px;padding:15px 18px;transition:transform .08s,filter .15s}
 .big:active{transform:scale(.98)} .big:disabled{filter:grayscale(1) opacity(.5)}
-.big.alt{background:none;border:1px solid var(--bd);color:var(--tx);margin-top:10px}
+.big.alt{background:none;border:1px solid var(--bd);color:var(--tx)}
+.open .big+.big{margin-top:10px}
 .err{color:var(--bad);margin:14px 0 0;font-size:14px}
 .fine{font-size:13px;color:var(--mu);margin:16px 4px}
 </style>
 <section id="vOpen">
   <div class="open">
-    <p><b>Plug in your USB</b>, then open the rekordbox database on it:</p>
-    <div class="path">USB &rsaquo; PIONEER &rsaquo; rekordbox &rsaquo; export.pdb</div>
+    <p id="lead"><b>Plug in your USB</b>, then open the rekordbox database on it:</p>
+    <div class="path" id="pathHint">USB &rsaquo; PIONEER &rsaquo; rekordbox &rsaquo; export.pdb</div>
     <button class="big" id="last" hidden></button>
+    <button class="big" id="pickDir" hidden>Choose USB drive</button>
     <button class="big" id="pick">Open export.pdb</button>
     <input type="file" id="file" hidden>
     <p class="err" id="openErr" hidden></p>
@@ -283,6 +285,7 @@ const RB = (() => {
 const $ = id => document.getElementById(id);
 const framed = (() => { try { return self !== top; } catch (e) { return true; } })();
 const canInPlace = 'showOpenFilePicker' in window && !framed;
+const canDir = canInPlace && 'showDirectoryPicker' in window;
 let db = null, handle = null, fileName = 'export.pdb', current = null, downloads = null;
 const undo = new Map();      // playlist id -> order before the last shuffle
 const dirty = new Set();     // playlists changed since the last save (download mode)
@@ -293,9 +296,11 @@ $('modeNote').textContent = canInPlace
   ? 'Changes are written straight to the USB each time you shuffle. Eject the drive safely when you\u2019re done.'
   : 'After shuffling you\u2019ll save a new copy of the file, then replace the old one on the USB with it.';
 
+if (canDir) { $('pathHint').hidden = true; $('lead').innerHTML = '<b>Plug in your USB</b>, then choose the drive. The rekordbox library on it is found automatically.'; }
+
 function status(msg, kind) { const s = $('status'); s.textContent = msg || ''; s.className = 'status' + (kind ? ' ' + kind : ''); }
 
-// Remember the picked file between visits so reopening is a single tap.
+// Remember the picked drive (or file) between visits so reopening is a single tap.
 const idb = (mode, fn) => new Promise((res, rej) => {
   const o = indexedDB.open('rbshuffle', 1);
   o.onupgradeneeded = () => o.result.createObjectStore('kv');
@@ -304,36 +309,69 @@ const idb = (mode, fn) => new Promise((res, rej) => {
 });
 let saved = null;
 function offerLast(h) {
-  saved = h; $('last').hidden = !h; $('pick').classList.toggle('alt', !!h);
-  $('last').textContent = h ? 'Reopen ' + h.name : '';
-  $('pick').textContent = h ? 'Choose a different file' : 'Open export.pdb';
+  saved = h; $('last').hidden = !h;
+  $('last').textContent = h ? 'Reopen ' + (h.kind === 'directory' ? 'USB \u201c' + h.name + '\u201d' : h.name) : '';
+  $('pickDir').hidden = !canDir;
+  $('pickDir').classList.toggle('alt', !!h);
+  $('pick').classList.toggle('alt', !!h || canDir);
+  $('pick').textContent = canDir ? 'Pick export.pdb myself' : h ? 'Choose a different file' : 'Open export.pdb';
 }
+offerLast(null);
 if (canInPlace) idb('readonly', s => s.get('handle')).then(h => h && offerLast(h)).catch(() => {});
 
-async function useHandle(h) {
+// Case-insensitive child lookup (FAT/exFAT drives don't care about case, some file providers do).
+async function child(dir, name, isDir) {
+  try { return await (isDir ? dir.getDirectoryHandle(name) : dir.getFileHandle(name)); } catch (e) {}
+  try {
+    for await (const [n, h] of dir.entries())
+      if (n.toLowerCase() === name.toLowerCase() && (h.kind === 'directory') === isDir) return h;
+  } catch (e) {}
+  return null;
+}
+// Finds export.pdb whether the picked folder is the drive, PIONEER, or PIONEER/rekordbox.
+async function findPdb(dir) {
+  for (const path of [['PIONEER', 'rekordbox'], ['rekordbox'], []]) {
+    let d = dir;
+    for (const part of path) d = d && await child(d, part, true);
+    const f = d && await child(d, 'export.pdb', false);
+    if (f) return f;
+  }
+  return null;
+}
+
+// source = what the user picked (drive folder or the file itself); it is what gets remembered.
+async function useSource(source) {
   let ok = true;
-  try { ok = (await h.requestPermission({ mode: 'readwrite' })) === 'granted'; } catch (e) {}
-  const file = await h.getFile();
-  handle = ok ? h : null;
-  if (ok) { idb('readwrite', s => s.put(h, 'handle')).catch(() => {}); offerLast(h); }
+  try { ok = (await source.requestPermission({ mode: 'readwrite' })) === 'granted'; } catch (e) {}
+  const fh = source.kind === 'directory' ? await findPdb(source) : source;
+  if (!fh) { const e = new Error('No rekordbox library found there. Choose the USB drive itself (the folder that contains PIONEER).'); e.notFound = true; throw e; }
+  const file = await fh.getFile();
+  handle = ok ? fh : null;
+  if (ok) { idb('readwrite', s => s.put(source, 'handle')).catch(() => {}); offerLast(source); }
   await load(file);
   if (!ok && db) status('No permission to write to this file, so you\u2019ll save a copy instead.', 'bad');
 }
+function openErr(msg) { $('openErr').textContent = msg; $('openErr').hidden = false; }
 
 $('last').onclick = async () => {
   $('openErr').hidden = true;
-  try { await useHandle(saved); }
+  try { await useSource(saved); }
   catch (e) {
     offerLast(null); idb('readwrite', s => s.delete('handle')).catch(() => {});
-    $('openErr').textContent = 'Couldn\u2019t reopen that file. Is the USB plugged in? Pick it again.'; $('openErr').hidden = false;
+    openErr('Couldn\u2019t reopen it. Is the USB plugged in? Choose it again.');
   }
+};
+$('pickDir').onclick = async () => {
+  $('openErr').hidden = true;
+  try { await useSource(await showDirectoryPicker({ mode: 'readwrite', id: 'rekordbox-usb' })); }
+  catch (e) { if (e.name !== 'AbortError') openErr(e.notFound ? e.message : 'Couldn\u2019t open that folder (' + (e.message || e.name) + '). Try \u201cPick export.pdb myself\u201d.'); }
 };
 $('pick').onclick = async () => {
   $('openErr').hidden = true;
   if (!canInPlace) return $('file').click();
   try {
     const [h] = await showOpenFilePicker({ multiple: false });
-    await useHandle(h);
+    await useSource(h);
   } catch (e) { if (e.name !== 'AbortError') { handle = null; $('file').click(); } }
 };
 $('file').onchange = e => { handle = null; if (e.target.files[0]) load(e.target.files[0]); e.target.value = ''; };
