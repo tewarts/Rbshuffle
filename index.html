@@ -39,7 +39,7 @@ button{font:inherit;color:inherit;cursor:pointer;touch-action:manipulation;-webk
   <button class="ghost" id="back" hidden aria-label="Back to playlists">&#8592; Playlists</button>
   <svg class="logo" id="logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h3.5c5 0 6 10 11 10H21M3 17h3.5c1.6 0 2.8-1 3.8-2.4M21 7h-3.5c-1.6 0-2.8 1-3.8 2.4M18 4l3 3-3 3M18 14l3 3-3 3"/></svg>
   <h1 id="title">Rekordbox USB Shuffle</h1>
-  <button class="ghost" id="reopen" hidden>Change file</button>
+  <button class="ghost" id="reopen" hidden>Change USB</button>
 </header>
 
 <style>
@@ -365,12 +365,17 @@ const OL = (() => {
     const salt = bytes.slice(0, 16), keys = await deriveKeys(salt);
     const plain = await pages(bytes, (p, n) => decryptPage(keys, p, n), onProgress);
     if (plain[16] !== 0x10 || plain[17] !== 0 || plain[20] !== RES) throw new Error('unexpected page layout');
-    if (plain[18] > 1 || plain[19] > 1) throw new Error('database is in a journal mode this tool does not handle');
+    // rekordbox keeps this file in write-ahead-log mode (header bytes 18/19 = 2), which the
+    // in-browser SQLite can't open. With no pending log file (the caller checks that), the mode
+    // is only a header flag: flip it to the classic mode here and flip it back in save().
+    const wal = plain[18] === 2 || plain[19] === 2;
+    if (plain[18] > 2 || plain[19] > 2) throw new Error('unknown database format version');
+    if (wal) { plain[18] = 1; plain[19] = 1; }
     const db = new SQL.Database(plain);
     check(db);
     const lists = rows(db, 'SELECT playlist_id, playlist_id_parent, name, attribute, sequenceNo FROM playlist ORDER BY sequenceNo')
       .map(([id, parent, name, attribute]) => ({ id, parent: parent || 0, name: name || '', folder: attribute === 1 }));
-    return { db, SQL, salt, keys, playlists: lists, size: bytes.length };
+    return { db, SQL, salt, keys, wal, playlists: lists, size: bytes.length };
   }
   // Tracks of one playlist in play order: [{ id, path }]
   const entries = (h, pid) => rows(h.db, 'SELECT pc.content_id, c.path FROM playlist_content pc LEFT JOIN content c ON c.content_id = pc.content_id WHERE pc.playlist_id = ? ORDER BY pc.sequenceNo, pc.content_id', [pid])
@@ -392,14 +397,28 @@ const OL = (() => {
   async function save(h, onProgress) {
     check(h.db);
     const plain = h.db.export();
-    if (plain.length % PAGE || plain[16] !== 0x10 || plain[17] !== 0 || plain[20] !== RES) throw new Error('unexpected layout after editing');
+    if (plain.length % PAGE || plain[16] !== 0x10 || plain[17] !== 0 || plain[20] !== RES || plain[18] !== 1 || plain[19] !== 1) throw new Error('unexpected layout after editing');
+    if (h.wal) { plain[18] = 2; plain[19] = 2; }           // back to the mode rekordbox wrote it in
     const out = await pages(plain, (p, n) => encryptPage(h.keys, h.salt, p, n), onProgress);
     const back = await pages(out, (p, n) => decryptPage(h.keys, p, n));
+    if (h.wal) { if (back[18] !== 2 || back[19] !== 2) throw new Error('format flag lost'); back[18] = 1; back[19] = 1; }
     const test = new h.SQL.Database(back);
     try { check(test); } finally { test.close(); }
     return out;
   }
-  return { open, entries, setOrder, save };
+  // content_id -> { title, artist, path } for every track
+  function tracks(h) {
+    const m = new Map();
+    let list;
+    try { list = rows(h.db, 'SELECT c.content_id, c.title, c.path, a.name FROM content c LEFT JOIN artist a ON a.artist_id = c.artist_id_artist'); }
+    catch (e) { list = rows(h.db, 'SELECT content_id, title, path, NULL FROM content'); }
+    for (const [id, title, path, artist] of list) m.set(id, { title: title || '', path: path || '', artist: artist || '' });
+    return m;
+  }
+  const counts = h => new Map(rows(h.db, 'SELECT playlist_id, COUNT(*) FROM playlist_content GROUP BY playlist_id'));
+  // Which tracks are in which playlists, ignoring order: equal for two files of the same library.
+  const signature = h => rows(h.db, 'SELECT playlist_id, content_id FROM playlist_content ORDER BY 1, 2').map(r => r[0] + ':' + r[1]).join(',');
+  return { open, entries, setOrder, save, tracks, counts, signature };
 })();
 </script>
 
@@ -409,15 +428,51 @@ const framed = (() => { try { return self !== top; } catch (e) { return true; } 
 const canInPlace = 'showOpenFilePicker' in window && !framed;
 const canDir = canInPlace && 'showDirectoryPicker' in window;
 let db = null, handle = null, fileName = 'export.pdb', current = null, downloads = null;
-// Backups never go on the USB. The untouched file is kept in this browser's storage (newest 3
-// libraries). `baseline` is that backup, parsed: Revert restores a playlist's order from it, and
+// ---- which library the screen shows ------------------------------------------------------
+// A rekordbox USB carries two copies of the playlists: OneLibrary (exportLibrary.db, read by
+// newer players and by rekordbox) and the older Device Library (export.pdb). `lib` is the
+// one on screen: OneLibrary whenever it can be read, otherwise the Device Library. Every
+// change is then copied to the other one (see "mirroring").
+let lib = null;
+const pdbView = () => ({
+  kind: 'pdb', playlists: db.playlists,
+  order: pid => RB.order(db, pid), track: id => db.tracks.get(id),
+  setOrder: (pid, ids) => { RB.setOrder(db, pid, ids); pdbDirty = true; },
+});
+function olView() {
+  const kids = new Map(), ids = new Set(ol.h.playlists.map(p => p.id)), counts = OL.counts(ol.h), list = [], seen = new Set();
+  for (const p of ol.h.playlists) { const k = ids.has(p.parent) ? p.parent : 0; if (!kids.has(k)) kids.set(k, []); kids.get(k).push(p); }
+  (function walk(parent, depth) {
+    for (const p of kids.get(parent) || []) {
+      if (seen.has(p.id)) continue; seen.add(p.id);
+      const folder = kids.has(p.id) || (p.folder && !counts.get(p.id));
+      list.push({ id: p.id, parent: p.parent, name: p.name, folder, depth, count: counts.get(p.id) || 0 });
+      walk(p.id, depth + 1);
+    }
+  })(0, 0);
+  const tracks = OL.tracks(ol.h);
+  return {
+    kind: 'ol', playlists: list,
+    order: pid => OL.entries(ol.h, pid).map(e => e.id), track: id => tracks.get(id),
+    setOrder: (pid, order) => { OL.setOrder(ol.h, pid, order); ol.dirty = true; },
+  };
+}
+
+// ---- backups -----------------------------------------------------------------------------
+// Backups never go on the USB. The untouched files are kept in this browser's storage (newest
+// 3 libraries). `base` is that backup, opened: Revert restores a playlist's order from it, and
 // it is found again on later visits, so Revert still works after closing the page.
-let baseline = null, backupDir = null;
-let baselineOL = null, baseOL = null;   // the backup's OneLibrary file (raw bytes), and it opened on demand for Revert
-const OLD_USB_BACKUP = 'export-backup-before-shuffle.pdb';   // written by an earlier version; cleaned up
+let base = null;                       // { pdb: parsed export.pdb | null, olBytes, ol: opened OneLibrary | null }
+let backupDir = null, pdbDirty = false;
+const OLD_USB_BACKUP = 'export-backup-before-shuffle.pdb';   // written by an early version; cleaned up
 const KEEP = 3;
-const changed = pid => { if (!baseline) return false; const a = RB.order(db, pid), b = RB.order(baseline, pid); return a.length !== b.length || a.some((v, i) => v !== b[i]); };
-// True when two files hold the same library and differ at most in playlist order.
+function baseOrder(pid) {
+  if (!base || !lib) return null;
+  if (lib.kind === 'ol') return base.ol ? OL.entries(base.ol, pid).map(e => e.id) : null;
+  return base.pdb ? RB.order(base.pdb, pid) : null;
+}
+const changed = pid => { const b = baseOrder(pid); if (!b) return false; const a = lib.order(pid); return a.length !== b.length || a.some((v, i) => v !== b[i]); };
+// True when two export.pdb files hold the same library and differ at most in playlist order.
 function sameLibrary(a, b) {
   if (a.dv.byteLength !== b.dv.byteLength) return false;
   const lists = d => d.playlists.filter(p => !p.folder), A = lists(a), B = lists(b);
@@ -431,28 +486,30 @@ async function storeBackup(bytes, olBytes) {
   await idb('readwrite', s => s.put([{ at: Date.now(), bytes, ol: olBytes || null }, ...rest].slice(0, KEEP), 'backups'));
 }
 async function findBaseline(id) {
-  const mine = db; let found = null, foundOL = null;
+  const mine = db, kind = lib.kind; let found = null;
   for (const b of await getBackups()) {
-    try { if (b.bytes.byteLength !== mine.dv.byteLength) continue; const d = RB.parse(b.bytes); if (sameLibrary(mine, d)) { found = d; foundOL = b.ol || null; break; } } catch (e) {}
+    try {
+      if (kind === 'ol') {
+        if (!b.ol || !new Uint8Array(b.ol, 0, 16).every((v, i) => v === ol.h.salt[i])) continue;      // different drive
+        const h = await OL.open(b.ol, await loadSql());
+        if (OL.signature(h) !== OL.signature(ol.h)) continue;
+        let pdb = null; try { const d = RB.parse(b.bytes); if (sameLibrary(mine, d)) pdb = d; } catch (e) {}
+        found = { pdb, olBytes: b.ol, ol: h }; break;
+      }
+      if (b.bytes.byteLength !== mine.dv.byteLength) continue;
+      const d = RB.parse(b.bytes);
+      if (sameLibrary(mine, d)) { found = { pdb: d, olBytes: b.ol || null, ol: null }; break; }
+    } catch (e) {}
   }
   if (id !== loadId) return;
-  if (found) { baseline = found; baselineOL = foundOL; baseOL = null; }
-  // An earlier version left a backup file on the USB: keep it as the backup if it still matches, then remove it.
-  const dir = backupDir;
-  if (dir) try {
-    const old = await within(dir.getFileHandle(OLD_USB_BACKUP), 8000, 'USB');
-    if (!found) {
-      const bytes = await within((await old.getFile()).arrayBuffer(), 60000, 'USB'), d = RB.parse(bytes);
-      if (sameLibrary(mine, d)) { await storeBackup(bytes); if (id === loadId && !baseline) baseline = d; }
-    }
-    await within(dir.removeEntry(OLD_USB_BACKUP), 8000, 'USB');
-  } catch (e) {}
+  if (found) base = found;
+  if (backupDir) within(backupDir.removeEntry(OLD_USB_BACKUP), 8000, 'USB').catch(() => {});
 }
 const dirty = new Set();     // playlists changed since the last save (download mode)
 
 window.claude?.use?.('downloads').then(d => { downloads = d; }).catch(() => {});
 
-const VERSION = 'v12';
+const VERSION = 'v13';
 $('modeNote').textContent = (canInPlace
   ? 'Changes are written straight to the USB each time you shuffle. Eject the drive safely when you\u2019re done.'
   : 'After shuffling you\u2019ll save a new copy of the file, then replace the old one on the USB with it.') + ' \u00b7 ' + VERSION;
@@ -661,25 +718,29 @@ $('file').onchange = e => {
 };
 $('reopen').onclick = () => { stopPreview(); show('open'); };
 
-// Shows the playlists straight away; the backup lookup runs in the background (baselineJob).
+// Shows the playlist screen at once; reading OneLibrary and looking up the backup carry on in
+// the background (olJob, then baselineJob) and the list fills in when they finish.
 let baselineJob = null, loadId = 0;
 function load(buf, name) {
   try {
     db = RB.parse(buf);
   } catch (e) { db = null; show('open'); openErr(e.message || 'Could not read that file.'); return; }
   fileName = /\.pdb$/i.test(name || '') ? name : 'export.pdb';
-  backupDir = handle ? pendingDir : null; baseline = null;
+  backupDir = handle ? pendingDir : null; base = null; pdbDirty = false;
   stopPreview(); music = pendingMusic; dirCache.clear();
   dirty.clear(); current = null; saveFailed = false; backupJob = null; backupFailed = false;
   const id = ++loadId;
-  baselineJob = findBaseline(id).catch(() => {}).then(() => {
+  lib = null; ol = null; olNote = '';
+  const refresh = () => { if (!$('vList').hidden) renderList(); else if (!$('vDetail').hidden && current) renderTracks(false); };
+  olJob = loadOL(id).catch(() => {}).then(() => {
     if (id !== loadId) return;
-    baselineJob = null;
-    if (!$('vList').hidden) renderList(); else if (!$('vDetail').hidden && current) renderTracks(false);
+    olJob = null;
+    try { lib = ol ? olView() : pdbView(); }
+    catch (e) { ol = null; lib = pdbView(); olNote = 'OneLibrary couldn\u2019t be read (' + (e.message || e.name) + '), so it is left untouched. Only the older Device Library is shuffled.'; }
+    $('libNote').textContent = olNote; refresh();
+    baselineJob = findBaseline(id).catch(() => {}).then(() => { if (id === loadId) { baselineJob = null; refresh(); } });
   });
-  baselineOL = null; baseOL = null; ol = null; olNote = backupDir ? 'Checking for OneLibrary on the USB\u2026' : '';
-  olJob = loadOL(id).catch(() => {}).then(() => { if (id === loadId) { olJob = null; $('libNote').textContent = olNote; } });
-  $('libNote').textContent = olNote;
+  $('libNote').textContent = '';
   renderList(); show('list');
 }
 
@@ -697,9 +758,10 @@ function show(view) {
 
 function renderList() {
   const box = $('playlists'); box.textContent = '';
-  const lists = db.playlists.filter(p => !p.folder);
-  if (!lists.length) { const p = document.createElement('p'); p.className = 'empty'; p.textContent = 'No playlists on this USB.'; box.append(p); return; }
-  for (const p of db.playlists) {
+  const note = msg => { const p = document.createElement('p'); p.className = 'empty'; p.textContent = msg; box.append(p); };
+  if (!lib) return note('Reading the libraries on the USB\u2026');
+  if (!lib.playlists.some(p => !p.folder)) return note('No playlists on this USB.');
+  for (const p of lib.playlists) {
     const el = document.createElement(p.folder ? 'div' : 'button');
     el.style.paddingLeft = 12 + p.depth * 16 + 'px';
     if (p.folder) { el.className = 'folder'; el.textContent = p.name; }
@@ -716,11 +778,11 @@ function renderList() {
 }
 
 function renderTracks(flash) {
-  const ids = RB.order(db, current.id), ol = $('tracks'), MAX = 400;
+  const ids = lib.order(current.id), ol = $('tracks'), MAX = 400;
   $('meta').textContent = ids.length + (ids.length === 1 ? ' track' : ' tracks') + (changed(current.id) ? ' \u00b7 shuffled order' : ' \u00b7 original order');
   ol.textContent = '';
   ids.slice(0, MAX).forEach((id, i) => {
-    const t = db.tracks.get(id), li = document.createElement('li');
+    const t = lib.track(id), li = document.createElement('li');
     const n = document.createElement('span'); n.className = 'n'; n.textContent = i + 1;
     const w = document.createElement('div'); w.className = 't';
     const b = document.createElement('b'); b.textContent = (t && t.title) || 'Track ' + id;
@@ -737,7 +799,7 @@ function renderTracks(flash) {
   });
   if (ids.length > MAX) { const li = document.createElement('li'); li.className = 'more'; li.textContent = '+ ' + (ids.length - MAX) + ' more'; ol.append(li); }
   ol.classList.toggle('flash', !!flash);
-  $('pvEnable').hidden = !(canDir && !music && ids.some(id => (db.tracks.get(id) || {}).path));
+  $('pvEnable').hidden = !(canDir && !music && ids.some(id => (lib.track(id) || {}).path));
   paintPreview();
   $('shuffle').disabled = ids.length < 2;
   $('shuffle').textContent = changed(current.id) ? 'Shuffle again' : 'Shuffle';
@@ -801,7 +863,7 @@ async function togglePreview(id) {
     // A music folder remembered from an earlier visit needs its permission renewed (allowed here: this is a tap).
     if ((await music.handle.queryPermission({ mode: 'read' })) !== 'granted' && (await music.handle.requestPermission({ mode: 'read' })) !== 'granted') throw new Error('no permission to read the music folder');
     if (token !== pv.token) return;
-    const file = await trackFile(db.tracks.get(id).path);
+    const file = await trackFile(lib.track(id).path);
     if (token !== pv.token) return;
     pv.url = URL.createObjectURL(file); audio.src = pv.url;
     await new Promise((res, rej) => { audio.onloadedmetadata = res; audio.onerror = () => rej(new Error('this browser can\u2019t play that file type')); });
@@ -863,12 +925,15 @@ async function loadOL(id) {
   try {
     const fh = await child(dir, 'exportLibrary.db', false);
     if (!fh) { olNote = 'No OneLibrary on this USB: only the Device Library is shuffled.'; return; }
+    // A leftover write-ahead log means rekordbox didn't finish writing this library: don't touch it.
+    const log = await child(dir, 'exportLibrary.db-wal', false);
+    if (log && (await within(log.getFile(), LOOKUP_MS, 'Android (checking OneLibrary)')).size > 0) throw new Error('rekordbox didn\u2019t close it cleanly; open the USB in rekordbox and eject it properly');
     const file = await within(fh.getFile(), LOOKUP_MS, 'Android (opening exportLibrary.db)');
     const raw = await readAll(file, () => {});
     const h = await OL.open(raw, await loadSql());
     if (id !== loadId) return;
     ol = { h, handle: fh, raw, dirty: false };
-    olNote = 'Shuffles are written to both libraries on this USB: OneLibrary and Device Library.';
+    olNote = 'Showing OneLibrary. Shuffles are also copied to the older Device Library where it has the same playlist.';
   } catch (e) {
     if (id === loadId) olNote = 'OneLibrary couldn\u2019t be read (' + (e.message || e.name) + '), so it is left untouched. Only the older Device Library is shuffled.';
   }
@@ -879,48 +944,49 @@ function chain(list, node) {          // "Folder/Sub/Playlist" from parent links
   for (let n = node, guard = 0; n && guard < 20; n = byId.get(n.parent), guard++) names.unshift(n.name);
   return names.join('/');
 }
-// The OneLibrary playlist that corresponds to a Device Library playlist (same name, then same folder path).
-function olMatch(pid) {
-  const p = db.playlists.find(x => x.id === pid && !x.folder);
-  if (!ol || !p) return null;
-  const named = ol.h.playlists.filter(x => x.name === p.name);
+// ---- mirroring: copy a change in the library on screen to the other library ---------------
+// Playlists are matched by name (then folder path); tracks by file path.
+function twin(fromList, node, toList, count) {
+  if (!node) return null;
+  const named = toList.filter(x => !x.folder && x.name === node.name);
   if (named.length < 2) return named[0] || null;
-  const want = chain(db.playlists, p);
-  return named.find(x => chain(ol.h.playlists, x) === want) || named.find(x => OL.entries(ol.h, x.id).length === p.count) || named[0];
+  const want = chain(fromList, node);
+  return named.find(x => chain(toList, x) === want) || named.find(x => count(x) === node.count) || named[0];
 }
-// Applies the Device Library playlist's current order to its OneLibrary twin. Returns what happened.
-function syncOL(pid) {
-  if (!ol) return 'none';
-  const m = olMatch(pid); if (!m) return 'missing';
-  const cur = OL.entries(ol.h, m.id); if (cur.length < 2) return 'same';
-  const pos = new Map();
-  RB.order(db, pid).forEach((tid, i) => { const k = normPath((db.tracks.get(tid) || {}).path); if (k && !pos.has(k)) pos.set(k, i); });
-  const hit = cur.filter(e => pos.has(normPath(e.path))).length;
-  let ids, result;
-  if (hit && hit >= cur.length / 2) {
-    ids = cur.map((e, i) => ({ id: e.id, k: pos.has(normPath(e.path)) ? pos.get(normPath(e.path)) : 1e9 + i })).sort((a, b) => a.k - b.k).map(x => x.id);
-    result = hit === cur.length ? 'same' : 'partial';
-  } else {                           // the two libraries don't describe the same files: shuffle this one on its own
-    ids = cur.map(e => e.id);
-    for (let i = ids.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [ids[i], ids[j]] = [ids[j], ids[i]]; }
-    result = 'separate';
+// New order for `entries` ([{ id, path }]) that follows `paths` (the order just set in the other library).
+function follow(entries, paths) {
+  const pos = new Map(); paths.forEach((x, i) => { const k = normPath(x); if (k && !pos.has(k)) pos.set(k, i); });
+  const hit = entries.filter(e => pos.has(normPath(e.path))).length;
+  if (hit && hit >= entries.length / 2)
+    return { ids: entries.map((e, i) => ({ id: e.id, k: pos.has(normPath(e.path)) ? pos.get(normPath(e.path)) : 1e9 + i })).sort((a, b) => a.k - b.k).map(x => x.id), result: hit === entries.length ? 'same' : 'partial' };
+  const ids = entries.map(e => e.id);            // the two libraries don't describe the same files: shuffle on its own
+  for (let i = ids.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [ids[i], ids[j]] = [ids[j], ids[i]]; }
+  return { ids, result: 'separate' };
+}
+const sameSet = (a, b) => a.length === b.length && a.slice().sort((x, y) => x - y).join() === b.slice().sort((x, y) => x - y).join();
+async function mirror(pid, isRevert) {
+  const paths = lib.order(pid).map(id => (lib.track(id) || {}).path);
+  const node = lib.playlists.find(x => x.id === pid);
+  if (lib.kind === 'pdb') {                          // Device Library on screen -> OneLibrary
+    if (!ol) return 'none';
+    const m = twin(db.playlists, node, ol.h.playlists.map(x => ({ ...x, folder: false })), x => OL.entries(ol.h, x.id).length);
+    if (!m) return 'missing';
+    const cur = OL.entries(ol.h, m.id); if (cur.length < 2) return 'same';
+    if (isRevert && base && base.olBytes) try {
+      if (!base.ol) base.ol = await OL.open(base.olBytes, await loadSql());
+      OL.setOrder(ol.h, m.id, OL.entries(base.ol, m.id).map(e => e.id)); ol.dirty = true; return 'same';
+    } catch (e) {}
+    const f = follow(cur, paths); OL.setOrder(ol.h, m.id, f.ids); ol.dirty = true; return f.result;
   }
-  OL.setOrder(ol.h, m.id, ids); ol.dirty = true;
-  return result;
+  const m = twin(lib.playlists, node, db.playlists, x => x.count);     // OneLibrary on screen -> Device Library
+  if (!m) return 'nopdb';
+  const cur = RB.order(db, m.id); if (cur.length < 2) return 'same';
+  if (isRevert && base && base.pdb) { const was = RB.order(base.pdb, m.id); if (sameSet(was, cur)) { RB.setOrder(db, m.id, was); pdbDirty = true; return 'same'; } }
+  const f = follow(cur.map(id => ({ id, path: (db.tracks.get(id) || {}).path })), paths);
+  RB.setOrder(db, m.id, f.ids); pdbDirty = true; return f.result;
 }
-// Revert: put the OneLibrary playlist back exactly as it is in the backup, when the backup has it.
-async function revertOL(pid) {
-  if (!ol) return 'none';
-  const m = olMatch(pid); if (!m) return 'missing';
-  try {
-    if (!baselineOL) throw 0;
-    if (!baseOL) baseOL = await OL.open(baselineOL, await loadSql());
-    OL.setOrder(ol.h, m.id, OL.entries(baseOL, m.id).map(e => e.id)); ol.dirty = true;
-    return 'same';
-  } catch (e) { return syncOL(pid); }
-}
-const OL_NOTE = { same: ' Both libraries updated.', partial: ' Both libraries updated (a few tracks exist in only one of them).', separate: ' OneLibrary was shuffled separately because its tracks didn\u2019t match up.',
-  missing: ' This playlist isn\u2019t in OneLibrary, so only the Device Library changed.', none: ' Only the older Device Library changed.', failed: ' OneLibrary could not be changed.' };
+const OL_NOTE = { same: ' Both libraries updated.', partial: ' Both libraries updated (a few tracks exist in only one of them).', separate: ' The other library was shuffled separately because its tracks didn\u2019t match up.',
+  missing: ' This playlist isn\u2019t in OneLibrary, so only the Device Library changed.', nopdb: ' OneLibrary updated (the older Device Library has no copy of this playlist).', none: ' Only the older Device Library changed.', failed: ' The other library could not be changed.' };
 
 async function putFile(getHandle, setHandle, name, data) {
   try { await put(getHandle(), data); }
@@ -932,8 +998,11 @@ async function putFile(getHandle, setHandle, name, data) {
   }
 }
 async function writeOnce() {
-  const data = new Uint8Array(db.dv.buffer).slice();   // snapshot, so later taps can't change it mid-write
-  await putFile(() => handle, h => { handle = h; }, 'export.pdb', data);
+  if (pdbDirty) {
+    const data = new Uint8Array(db.dv.buffer).slice();  // snapshot, so later taps can't change it mid-write
+    pdbDirty = false;
+    try { await putFile(() => handle, h => { handle = h; }, 'export.pdb', data); } catch (e) { pdbDirty = true; throw e; }
+  }
   if (ol && ol.dirty) {
     const bytes = await OL.save(ol.h);                  // encrypted, and re-checked before it is written
     ol.dirty = false;
@@ -962,34 +1031,44 @@ addEventListener('beforeunload', e => { if (writing) { e.preventDefault(); e.ret
 
 // Before the first change to a library that has no backup yet: keep the untouched file in
 // this browser's storage. Nothing extra is written to the USB.
-function ensureBackup() {
-  if (baseline) return '';
-  const bytes = db.dv.buffer.slice(0);
-  baseline = RB.parse(bytes);
-  baselineOL = ol ? ol.raw : null; baseOL = null;
-  backupJob = storeBackup(bytes, baselineOL).catch(() => { backupFailed = true; });
+async function ensureBackup() {
+  if (base) return '';
+  const bytes = db.dv.buffer.slice(0), olBytes = ol ? ol.raw : null;
+  base = { pdb: RB.parse(bytes), olBytes, ol: lib.kind === 'ol' ? await OL.open(olBytes, await loadSql()) : null };
+  backupJob = storeBackup(bytes, olBytes).catch(() => { backupFailed = true; });
   return ' Original backed up on this device.';
 }
-
-async function apply(change, doneMsg, isRevert) {
-  if (baselineJob) { status('Checking for an earlier backup\u2026'); await baselineJob; }
-  if (olJob) { status('Reading OneLibrary from the USB\u2026'); await olJob; }
-  const pid = current.id;
-  let note = ensureBackup();
-  change();
-  renderTracks(true);
-  if (handle) {
-    let r = 'failed';
-    try { r = isRevert ? await revertOL(pid) : syncOL(pid); } catch (e) {}
-    note = OL_NOTE[r] + note;
+function shuffled(ids) {
+  const out = ids.slice(), pick = n => { const a = new Uint32Array(1), lim = Math.floor(0x100000000 / n) * n; do crypto.getRandomValues(a); while (a[0] >= lim); return a[0] % n; };
+  for (let tries = 0; tries < 8; tries++) {
+    for (let i = out.length - 1; i > 0; i--) { const j = pick(i + 1); [out[i], out[j]] = [out[j], out[i]]; }
+    if (new Set(ids).size < 2 || out.some((v, i) => v !== ids[i])) break;
   }
-  if (!handle) { dirty.add(current.id); saveState(); status(doneMsg + ' Tap Save file when you\u2019re done.' + note, 'ok'); return; }
-  lastMsg = doneMsg + note;
-  flush();
+  return out;
 }
 
-$('shuffle').onclick = () => apply(() => { RB.shuffle(db, current.id); }, 'Shuffled \u2014 new order shown above.');
-$('undo').onclick = () => apply(() => { RB.setOrder(db, current.id, RB.order(baseline, current.id)); }, 'Reverted to the original order.', true);
+let applying = false;
+async function apply(change, doneMsg, isRevert) {
+  if (applying || !lib) return;
+  applying = true;
+  try {
+    if (baselineJob) { status('Checking for an earlier backup\u2026'); await baselineJob; }
+    const pid = current.id;
+    let note = await ensureBackup();
+    change(pid);
+    renderTracks(true);
+    if (!handle) { dirty.add(pid); saveState(); status(doneMsg + ' Tap Save file when you\u2019re done.' + note, 'ok'); return; }
+    let r = 'failed';
+    try { r = await mirror(pid, isRevert); } catch (e) {}
+    lastMsg = doneMsg + OL_NOTE[r] + note;
+    flush();
+  } catch (e) {
+    status('That didn\u2019t work (' + (e.message || e.name) + '). Nothing was changed on the USB.', 'bad');
+  } finally { applying = false; }
+}
+
+$('shuffle').onclick = () => apply(pid => lib.setOrder(pid, shuffled(lib.order(pid))), 'Shuffled \u2014 new order shown above.');
+$('undo').onclick = () => apply(pid => lib.setOrder(pid, baseOrder(pid)), 'Reverted to the original order.', true);
 $('back').onclick = () => { stopPreview(); renderList(); show('list'); };
 
 $('save').onclick = async () => {
