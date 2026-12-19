@@ -64,7 +64,7 @@ button{font:inherit;color:inherit;cursor:pointer;touch-action:manipulation;-webk
     <p id="lead"><b>Plug in your USB</b>, then open the rekordbox database on it:</p>
     <div class="path" id="pathHint">USB &rsaquo; PIONEER &rsaquo; rekordbox &rsaquo; export.pdb</div>
     <button class="big" id="last" hidden></button>
-    <button class="big" id="pickDir" hidden>Choose USB drive</button>
+    <button class="big" id="pickDir" hidden>Choose PIONEER folder</button>
     <button class="big" id="pick">Open export.pdb</button>
     <input type="file" id="file" hidden>
     <div class="msg" id="openMsg" role="status" hidden><div class="track"><div class="fill" id="bar"></div></div><span id="stepLabel"></span></div>
@@ -452,12 +452,12 @@ const dirty = new Set();     // playlists changed since the last save (download 
 
 window.claude?.use?.('downloads').then(d => { downloads = d; }).catch(() => {});
 
-const VERSION = 'v11';
+const VERSION = 'v12';
 $('modeNote').textContent = (canInPlace
   ? 'Changes are written straight to the USB each time you shuffle. Eject the drive safely when you\u2019re done.'
   : 'After shuffling you\u2019ll save a new copy of the file, then replace the old one on the USB with it.') + ' \u00b7 ' + VERSION;
 
-if (canDir) { $('pathHint').hidden = true; $('lead').innerHTML = '<b>Plug in your USB</b>, then choose the drive. The rekordbox library on it is found automatically.'; }
+if (canDir) { $('pathHint').hidden = true; $('lead').innerHTML = '<b>Plug in your USB</b>, then choose the <b>PIONEER</b> folder on it.'; }
 
 function status(msg, kind) { const s = $('status'); s.textContent = msg || ''; s.className = 'status' + (kind ? ' ' + kind : ''); }
 
@@ -482,14 +482,16 @@ function offerLast(rec) {
   saved = rec || null;
   const h = saved && saved.source;
   $('last').hidden = !h;
-  $('last').textContent = h ? 'Reopen ' + (h.kind === 'directory' ? 'USB \u201c' + h.name + '\u201d' : h.name) : '';
+  $('last').textContent = h ? (h.kind === 'directory' ? 'Reopen last USB' : 'Reopen ' + h.name) : '';
   $('pickDir').hidden = !canDir;
   $('pickDir').classList.toggle('alt', !!h);
   $('pick').classList.toggle('alt', !!h || canDir);
+  $('pick').hidden = canDir;                 // the single-file route is only for browsers that can't pick folders
   $('pick').textContent = canDir ? 'Pick export.pdb myself' : h ? 'Choose a different file' : 'Open export.pdb';
 }
 offerLast(null);
-if (canInPlace) idb('readonly', s => s.get('handle')).then(h => h && offerLast(h)).catch(() => {});
+const isPioneer = h => !!h && h.kind === 'directory' && (h.name || '').toLowerCase() === 'pioneer';
+if (canInPlace) idb('readonly', s => s.get('handle')).then(h => { const src = h && (h.kind ? h : h.source); if (canDir ? isPioneer(src) : src) offerLast(h); }).catch(() => {});
 
 // ---- finding the library on the drive -------------------------------------------------
 // Android answers folder lookups on USB drives slowly (sometimes tens of seconds right after
@@ -523,7 +525,7 @@ async function child(dir, name, isDir, say) {
 // Finds export.pdb whether the picked folder is the drive, PIONEER, or PIONEER/rekordbox.
 async function findPdb(dir, say) {
   const name = (dir.name || '').toLowerCase();
-  const paths = name === 'rekordbox' ? [[]] : name === 'pioneer' ? [['rekordbox'], []] : [['PIONEER', 'rekordbox'], ['rekordbox'], []];
+  const paths = name === 'pioneer' ? [['rekordbox']] : [['PIONEER', 'rekordbox'], ['rekordbox'], []];
   for (const path of paths) {
     let d = dir;
     for (const part of path) d = d && await child(d, part, true, say);
@@ -598,7 +600,7 @@ async function useSource(source, known) {
     found = source.kind === 'directory' ? await findPdb(source, msg => step(3, msg)) : { file: source, dir: null, root: null };
   }
   const fh = found && found.file;
-  if (!fh) { const e = new Error('No rekordbox library found there. Choose the USB drive itself (the folder that contains PIONEER).'); e.notFound = true; throw e; }
+  if (!fh) { const e = new Error('No rekordbox library found in that PIONEER folder. Is this a rekordbox-exported USB?'); e.notFound = true; throw e; }
   step(4, 'Opening export.pdb\u2026');
   if (!file) file = await within(fh.getFile(), LOOKUP_MS, 'Android (opening export.pdb on the USB)');
   const mb = (file.size / 1048576).toFixed(1) + ' MB';
@@ -621,17 +623,19 @@ $('last').onclick = () => opening(async () => {
   catch (e) {
     if (e.notFound) return openErr(e.message);
     offerLast(null); idb('readwrite', s => s.delete('handle')).catch(() => {});
-    openErr(e.stalled ? 'Stalled: ' + e.message + '. Close any other tabs of this page, unplug the USB, plug it back in, wait 10 seconds and try again.' : 'Couldn\u2019t reopen it (' + (e.message || e.name) + '). Is the USB plugged in? Tap Choose USB drive.');
+    openErr(e.stalled ? 'Stalled: ' + e.message + '. Close any other tabs of this page, unplug the USB, plug it back in, wait 10 seconds and try again.' : 'Couldn\u2019t reopen it (' + (e.message || e.name) + '). Is the USB plugged in? Tap Choose PIONEER folder.');
   }
 });
 $('pickDir').onclick = () => opening(async () => {
   try {
-    step(1, 'Choose the USB drive, then tap \u201cUse this folder\u201d\u2026');
-    await useSource(await showDirectoryPicker({ mode: 'readwrite', id: 'rekordbox-usb' }));
+    step(1, 'Open the USB, tap the PIONEER folder, then \u201cUse this folder\u201d\u2026');
+    const picked = await showDirectoryPicker({ mode: 'readwrite', id: 'rekordbox-usb' });
+    if (!isPioneer(picked)) return openErr('That was \u201c' + (picked.name || 'the top of the drive') + '\u201d. Open the USB and choose the folder named PIONEER.');
+    await useSource(picked);
   } catch (e) {
     if (e.name === 'AbortError') return;
     if (pickerStuck(e)) return openErr(STUCK, true);
-    openErr(e.notFound ? e.message : e.stalled ? 'Stalled: ' + e.message + '. Tap Choose USB drive again, open the drive and choose the PIONEER folder inside it instead.' : 'Couldn\u2019t open that folder (' + (e.message || e.name) + ').');
+    openErr(e.notFound ? e.message : e.stalled ? 'Stalled: ' + e.message + '. Close any other tabs of this page, unplug the USB, plug it back in, wait 10 seconds and try again.' : 'Couldn\u2019t open that folder (' + (e.message || e.name) + ').');
   }
 });
 $('pick').onclick = () => {
@@ -855,7 +859,7 @@ function loadSql() {
 }
 async function loadOL(id) {
   const dir = backupDir;
-  if (!dir) { olNote = handle ? 'OneLibrary can\u2019t be reached when you pick the file yourself, so only the older Device Library is shuffled. Choose the drive or the PIONEER folder to shuffle both.' : ''; return; }
+  if (!dir) { olNote = handle ? 'OneLibrary can\u2019t be reached when you pick the file yourself, so only the older Device Library is shuffled.' : ''; return; }
   try {
     const fh = await child(dir, 'exportLibrary.db', false);
     if (!fh) { olNote = 'No OneLibrary on this USB: only the Device Library is shuffled.'; return; }
