@@ -52,10 +52,10 @@ button{font:inherit;color:inherit;cursor:pointer;touch-action:manipulation;-webk
 .big.alt{background:none;border:1px solid var(--bd);color:var(--tx)}
 .open .big+.big{margin-top:10px}
 .err{color:var(--bad);margin:14px 0 0;font-size:14px}
-.open .msg{display:flex;gap:10px;align-items:center;color:var(--tx);margin:14px 0 0;font-size:14px}
-.open .msg::before{content:"";width:14px;height:14px;flex:none;border-radius:50%;border:2px solid var(--bd);border-top-color:var(--ac);animation:spin .8s linear infinite}
-@keyframes spin{to{transform:rotate(1turn)}}
-.busy .big{opacity:.45;pointer-events:none}
+.open .msg{color:var(--tx);margin:16px 0 0;font-size:14px;font-variant-numeric:tabular-nums}
+.track{height:8px;border-radius:4px;background:var(--s2);overflow:hidden;margin-bottom:8px}
+.fill{height:100%;width:0;border-radius:4px;background:var(--ac);transition:width .25s}
+.busy .big:not(#reload){opacity:.45;pointer-events:none}
 .open .err+.big{margin-top:12px}
 .fine{font-size:13px;color:var(--mu);margin:16px 4px}
 </style>
@@ -67,7 +67,7 @@ button{font:inherit;color:inherit;cursor:pointer;touch-action:manipulation;-webk
     <button class="big" id="pickDir" hidden>Choose USB drive</button>
     <button class="big" id="pick">Open export.pdb</button>
     <input type="file" id="file" hidden>
-    <p class="msg" id="openMsg" role="status" hidden></p>
+    <div class="msg" id="openMsg" role="status" hidden><div class="track"><div class="fill" id="bar"></div></div><span id="stepLabel"></span></div>
     <p class="err" id="openErr" hidden></p>
     <button class="big alt" id="reload" hidden>Reload page</button>
   </div>
@@ -336,7 +336,7 @@ const dirty = new Set();     // playlists changed since the last save (download 
 
 window.claude?.use?.('downloads').then(d => { downloads = d; }).catch(() => {});
 
-const VERSION = 'v7';
+const VERSION = 'v8';
 $('modeNote').textContent = (canInPlace
   ? 'Changes are written straight to the USB each time you shuffle. Eject the drive safely when you\u2019re done.'
   : 'After shuffling you\u2019ll save a new copy of the file, then replace the old one on the USB with it.') + ' \u00b7 ' + VERSION;
@@ -392,11 +392,39 @@ async function findPdb(dir) {
 
 // One open action at a time, with visible progress, so taps never pile up behind a slow USB.
 let busy = false;
-function step(msg) { $('openMsg').textContent = msg || ''; $('openMsg').hidden = !msg; }
+const STEPS = 4;
+let stepNo = 0, stepText = '', stepFrac = 0, stepStart = 0, stepTimer = null;
+function paintStep() {
+  const secs = Math.floor((Date.now() - stepStart) / 1000);
+  $('stepLabel').textContent = 'Step ' + stepNo + ' of ' + STEPS + ' \u00b7 ' + stepText + (secs >= 2 ? ' (' + secs + 's)' : '');
+  $('bar').style.width = Math.min(100, (stepNo - 1 + stepFrac) / STEPS * 100) + '%';
+  // Step 1 is the system picker. If it never appeared, Chrome's picker is stuck and only a reload clears it.
+  if (stepNo === 1 && secs >= 10) { $('reload').hidden = false; $('stepLabel').textContent += ' \u2014 no picker on screen? Reload the page.'; }
+}
+function step(n, msg, frac) {
+  if (!n) { clearInterval(stepTimer); stepTimer = null; stepNo = 0; $('openMsg').hidden = true; return; }
+  if (n !== stepNo || msg !== stepText) { stepNo = n; stepText = msg; stepStart = Date.now(); }
+  stepFrac = frac || 0; $('openMsg').hidden = false; paintStep();
+  if (!stepTimer) stepTimer = setInterval(paintStep, 500);
+}
+// Reads a file in chunks so the bar can show real progress, and so a stalled USB is noticed quickly.
+async function readAll(file, onProgress) {
+  const size = file.size;
+  if (!file.stream || !size) return within(file.arrayBuffer(), 120000, 'The USB (reading export.pdb)');
+  let out = new Uint8Array(size), got = 0;
+  const reader = file.stream().getReader();
+  for (;;) {
+    const { done, value } = await within(reader.read(), 20000, 'The USB (reading export.pdb, stopped at ' + Math.round(got / size * 100) + '%)');
+    if (done) break;
+    if (got + value.length > out.length) { const bigger = new Uint8Array(Math.max(out.length * 2, got + value.length)); bigger.set(out.subarray(0, got)); out = bigger; }
+    out.set(value, got); got += value.length; onProgress(Math.min(1, got / size));
+  }
+  return got === out.length ? out.buffer : out.buffer.slice(0, got);
+}
 async function opening(fn) {
   if (busy) return;
   busy = true; $('openErr').hidden = true; $('reload').hidden = true; $('vOpen').classList.add('busy');
-  try { await fn(); } finally { busy = false; step(''); $('vOpen').classList.remove('busy'); }
+  try { await fn(); } finally { busy = false; step(0); $('vOpen').classList.remove('busy'); }
 }
 function openErr(msg, offerReload) { $('openErr').textContent = msg; $('openErr').hidden = false; $('reload').hidden = !offerReload; }
 $('reload').onclick = () => location.reload();
@@ -404,16 +432,26 @@ $('reload').onclick = () => location.reload();
 // source = what the user picked (drive folder or the file itself); it is what gets remembered.
 async function useSource(source) {
   let ok = true;
-  step('Waiting for permission to edit the USB\u2026');
-  try { ok = (await within(source.requestPermission({ mode: 'readwrite' }), 90000, 'The permission prompt')) === 'granted'; }
-  catch (e) { if (e.stalled) throw e; }
-  step('Looking for the rekordbox library\u2026');
-  const found = source.kind === 'directory' ? await within(findPdb(source), 30000, 'The USB (finding the library)') : { file: source, dir: null };
+  $('reload').hidden = true;
+  step(2, 'Checking permission to edit the USB\u2026');
+  try {
+    // A drive that was just picked already has permission; only ask when it's missing.
+    let state = 'prompt';
+    try { state = await within(source.queryPermission({ mode: 'readwrite' }), 10000, 'Chrome (checking permission)'); } catch (e) {}
+    if (state !== 'granted') {
+      step(2, 'Waiting for you to allow editing\u2026');
+      state = await within(source.requestPermission({ mode: 'readwrite' }), 60000, 'The permission prompt');
+    }
+    ok = state === 'granted';
+  } catch (e) { if (e.stalled) throw e; }
+  step(3, 'Looking for the rekordbox library on the USB\u2026');
+  const found = source.kind === 'directory' ? await within(findPdb(source), 20000, 'The USB (looking for PIONEER \u203a rekordbox \u203a export.pdb)') : { file: source, dir: null };
   const fh = found && found.file;
   if (!fh) { const e = new Error('No rekordbox library found there. Choose the USB drive itself (the folder that contains PIONEER).'); e.notFound = true; throw e; }
-  step('Reading the library from the USB\u2026');
-  const file = await within(fh.getFile(), 30000, 'The USB (opening export.pdb)');
-  const buf = await within(file.arrayBuffer(), 120000, 'The USB (reading export.pdb)');
+  step(4, 'Opening export.pdb\u2026');
+  const file = await within(fh.getFile(), 20000, 'The USB (opening export.pdb)');
+  const mb = (file.size / 1048576).toFixed(1) + ' MB';
+  const buf = await readAll(file, f => step(4, 'Reading export.pdb, ' + Math.round(f * 100) + '% of ' + mb + '\u2026', f));
   handle = ok ? fh : null; pendingDir = ok ? found.dir : null;
   if (ok) { idb('readwrite', s => s.put(source, 'handle')).catch(() => {}); offerLast(source); }
   load(buf, file.name);
@@ -427,38 +465,38 @@ $('last').onclick = () => opening(async () => {
   catch (e) {
     if (e.notFound) return openErr(e.message);
     offerLast(null); idb('readwrite', s => s.delete('handle')).catch(() => {});
-    openErr(e.stalled ? 'Reopening stalled: ' + e.message + '. Tap Choose USB drive and pick it again.' : 'Couldn\u2019t reopen it (' + (e.message || e.name) + '). Is the USB plugged in? Tap Choose USB drive.');
+    openErr(e.stalled ? 'Stalled: ' + e.message + '. Tap Choose USB drive and pick it again, or use \u201cPick export.pdb myself\u201d.' : 'Couldn\u2019t reopen it (' + (e.message || e.name) + '). Is the USB plugged in? Tap Choose USB drive.');
   }
 });
 $('pickDir').onclick = () => opening(async () => {
   try {
-    step('Choose the USB drive, then tap \u201cUse this folder\u201d\u2026');
+    step(1, 'Choose the USB drive, then tap \u201cUse this folder\u201d\u2026');
     await useSource(await showDirectoryPicker({ mode: 'readwrite', id: 'rekordbox-usb' }));
   } catch (e) {
     if (e.name === 'AbortError') return;
     if (pickerStuck(e)) return openErr(STUCK, true);
-    openErr(e.notFound ? e.message : e.stalled ? e.message + '. Unplug and replug the USB, then try again.' : 'Couldn\u2019t open that folder (' + (e.message || e.name) + '). Try \u201cPick export.pdb myself\u201d.');
+    openErr(e.notFound ? e.message : e.stalled ? 'Stalled: ' + e.message + '. Try \u201cPick export.pdb myself\u201d, or unplug and replug the USB.' : 'Couldn\u2019t open that folder (' + (e.message || e.name) + '). Try \u201cPick export.pdb myself\u201d.');
   }
 });
 $('pick').onclick = () => {
   if (!canInPlace) return $('file').click();
   opening(async () => {
     try {
-      step('Pick export.pdb\u2026');
+      step(1, 'Pick export.pdb\u2026');
       const [h] = await showOpenFilePicker({ multiple: false });
       await useSource(h);
     } catch (e) {
       if (e.name === 'AbortError') return;
       if (pickerStuck(e)) return openErr(STUCK, true);
-      openErr(e.stalled ? e.message + '. Unplug and replug the USB, then try again.' : 'Couldn\u2019t open that file (' + (e.message || e.name) + ').');
+      openErr(e.stalled ? 'Stalled: ' + e.message + '. Unplug and replug the USB, then try again.' : 'Couldn\u2019t open that file (' + (e.message || e.name) + ').');
     }
   });
 };
 $('file').onchange = e => {
   const f = e.target.files[0]; e.target.value = '';
   if (f) opening(async () => {
-    handle = null; pendingDir = null; step('Reading the library\u2026');
-    try { load(await within(f.arrayBuffer(), 120000, 'Reading the file'), f.name); } catch (err) { openErr(err.message || 'Could not read that file.'); }
+    handle = null; pendingDir = null; step(4, 'Reading export.pdb\u2026');
+    try { load(await readAll(f, x => step(4, 'Reading export.pdb, ' + Math.round(x * 100) + '%\u2026', x)), f.name); } catch (err) { openErr(err.message || 'Could not read that file.'); }
   });
 };
 $('reopen').onclick = () => { show('open'); };
