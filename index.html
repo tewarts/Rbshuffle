@@ -287,9 +287,41 @@ const framed = (() => { try { return self !== top; } catch (e) { return true; } 
 const canInPlace = 'showOpenFilePicker' in window && !framed;
 const canDir = canInPlace && 'showDirectoryPicker' in window;
 let db = null, handle = null, fileName = 'export.pdb', current = null, downloads = null;
-let orig = null, backedUp = false, backupDir = null;   // untouched copy of the file as it was opened
-const BACKUP = 'export-backup-before-shuffle.pdb';
-const undo = new Map();      // playlist id -> order before the last shuffle
+// Backups never go on the USB. The untouched file is kept in this browser's storage (newest 3
+// libraries). `baseline` is that backup, parsed: Revert restores a playlist's order from it, and
+// it is found again on later visits, so Revert still works after closing the page.
+let baseline = null, backupDir = null;
+const OLD_USB_BACKUP = 'export-backup-before-shuffle.pdb';   // written by an earlier version; cleaned up
+const KEEP = 3;
+const changed = pid => { if (!baseline) return false; const a = RB.order(db, pid), b = RB.order(baseline, pid); return a.length !== b.length || a.some((v, i) => v !== b[i]); };
+// True when two files hold the same library and differ at most in playlist order.
+function sameLibrary(a, b) {
+  if (a.dv.byteLength !== b.dv.byteLength) return false;
+  const lists = d => d.playlists.filter(p => !p.folder), A = lists(a), B = lists(b);
+  if (A.length !== B.length) return false;
+  const key = (d, id) => RB.order(d, id).sort((x, y) => x - y).join();
+  return A.every(p => b.entries.has(p.id) === a.entries.has(p.id) && key(a, p.id) === key(b, p.id));
+}
+const getBackups = () => idb('readonly', s => s.get('backups')).then(v => v || []).catch(() => []);
+async function storeBackup(bytes) {
+  const rest = await getBackups();
+  await idb('readwrite', s => s.put([{ at: Date.now(), bytes }, ...rest].slice(0, KEEP), 'backups'));
+}
+async function findBaseline() {
+  baseline = null;
+  for (const b of await getBackups()) {
+    try { if (b.bytes.byteLength !== db.dv.byteLength) continue; const d = RB.parse(b.bytes); if (sameLibrary(db, d)) { baseline = d; break; } } catch (e) {}
+  }
+  // An earlier version left a backup file on the USB: keep it as the backup if it still matches, then remove it.
+  if (backupDir) try {
+    const old = await backupDir.getFileHandle(OLD_USB_BACKUP);
+    if (!baseline) try {
+      const bytes = await (await old.getFile()).arrayBuffer(), d = RB.parse(bytes);
+      if (sameLibrary(db, d)) { await storeBackup(bytes); baseline = d; }
+    } catch (e) { if (!baseline) throw e; }
+    await backupDir.removeEntry(OLD_USB_BACKUP);
+  } catch (e) {}
+}
 const dirty = new Set();     // playlists changed since the last save (download mode)
 
 window.claude?.use?.('downloads').then(d => { downloads = d; }).catch(() => {});
@@ -385,8 +417,9 @@ async function load(file) {
     fileName = /\.pdb$/i.test(file.name) ? file.name : 'export.pdb';
     const buf = await file.arrayBuffer();
     db = RB.parse(buf);
-    orig = buf.slice(0); backedUp = false; backupDir = handle ? pendingDir : null;
-    undo.clear(); dirty.clear(); current = null;
+    backupDir = handle ? pendingDir : null;
+    dirty.clear(); current = null;
+    await findBaseline();
     renderList(); show('list');
   } catch (e) {
     db = null; show('open');
@@ -402,7 +435,7 @@ function show(view) {
   $('dock').hidden = view === 'open';
   $('shuffleBar').hidden = view !== 'detail';
   $('saveBar').hidden = !(view !== 'open' && dirty.size && !handle);
-  if (view === 'list') status(dirty.size && !handle ? dirty.size + (dirty.size === 1 ? ' playlist' : ' playlists') + ' shuffled, not saved yet.' : '');
+  if (view === 'list') status(dirty.size && !handle ? dirty.size + (dirty.size === 1 ? ' playlist' : ' playlists') + ' changed, not saved yet.' : '');
   if (view !== 'open') scrollTo(0, 0);
 }
 
@@ -418,7 +451,7 @@ function renderList() {
       el.className = 'row';
       const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = p.name || 'Untitled';
       const ct = document.createElement('span'); ct.className = 'ct'; ct.textContent = p.count + (p.count === 1 ? ' track' : ' tracks');
-      if (dirty.has(p.id) || (handle && undo.has(p.id))) { const d = document.createElement('span'); d.className = 'dot'; d.title = 'Shuffled'; el.append(d); }
+      if (changed(p.id)) { const d = document.createElement('span'); d.className = 'dot'; d.title = 'Shuffled'; el.append(d); }
       el.append(nm, ct);
       el.onclick = () => { current = p; renderTracks(false); show('detail'); status(''); };
     }
@@ -428,7 +461,7 @@ function renderList() {
 
 function renderTracks(flash) {
   const ids = RB.order(db, current.id), ol = $('tracks'), MAX = 400;
-  $('meta').textContent = ids.length + (ids.length === 1 ? ' track' : ' tracks') + (undo.has(current.id) ? ' \u00b7 new shuffled order' : ' \u00b7 original order');
+  $('meta').textContent = ids.length + (ids.length === 1 ? ' track' : ' tracks') + (changed(current.id) ? ' \u00b7 shuffled order' : ' \u00b7 original order');
   ol.textContent = '';
   ids.slice(0, MAX).forEach((id, i) => {
     const t = db.tracks.get(id), li = document.createElement('li');
@@ -443,8 +476,8 @@ function renderTracks(flash) {
   if (ids.length > MAX) { const li = document.createElement('li'); li.className = 'more'; li.textContent = '+ ' + (ids.length - MAX) + ' more'; ol.append(li); }
   ol.classList.toggle('flash', !!flash);
   $('shuffle').disabled = ids.length < 2;
-  $('shuffle').textContent = undo.has(current.id) ? 'Shuffle again' : 'Shuffle';
-  $('undo').hidden = !undo.has(current.id);
+  $('shuffle').textContent = changed(current.id) ? 'Shuffle again' : 'Shuffle';
+  $('undo').hidden = !changed(current.id);
 }
 
 async function writeInPlace() {
@@ -452,22 +485,14 @@ async function writeInPlace() {
   await w.write(new Uint8Array(db.dv.buffer)); await w.close();
 }
 
-// Runs once per opened file, before the first change: saves the untouched file next to the
-// original on the USB, or in this browser's storage when the folder isn't writable.
+// Before the first change to a library that has no backup yet: keep the untouched file in
+// this browser's storage. Nothing extra is written to the USB.
 async function ensureBackup() {
-  if (backedUp) return '';
-  backedUp = true;
-  try {
-    if (!backupDir) throw 0;
-    const w = await (await backupDir.getFileHandle(BACKUP, { create: true })).createWritable();
-    await w.write(orig.slice(0)); await w.close();
-    return ' Backup of the original saved on the USB as ' + BACKUP + '.';
-  } catch (e) {}
-  try {
-    await idb('readwrite', s => s.put({ name: fileName, at: Date.now(), bytes: orig.slice(0) }, 'backup'));
-    return ' Backup of the original kept in this browser.';
-  } catch (e) {}
-  return ' Couldn\u2019t save a backup file; Revert still works until you close this page.';
+  if (baseline) return '';
+  const bytes = db.dv.buffer.slice(0);
+  baseline = RB.parse(bytes);
+  try { await storeBackup(bytes); return ' Original backed up on this device, not on the USB.'; }
+  catch (e) { return ' Couldn\u2019t store a backup; Revert works until you close this page.'; }
 }
 
 async function apply(change, doneMsg) {
@@ -481,14 +506,14 @@ async function apply(change, doneMsg) {
   $('shuffle').disabled = true; status('Writing to USB\u2026');
   try { await writeInPlace(); status(doneMsg + ' Saved to the USB.' + note, 'ok'); }
   catch (e) {
-    RB.setOrder(db, pid, before); undo.delete(pid); renderTracks(false);
+    RB.setOrder(db, pid, before); renderTracks(false);
     status('Couldn\u2019t write to the USB (' + (e.message || e.name) + '). Nothing was changed. Go back, tap Change file and pick it again.', 'bad');
   }
   $('shuffle').disabled = RB.order(db, pid).length < 2;
 }
 
-$('shuffle').onclick = () => apply(() => { const b = RB.shuffle(db, current.id); if (!undo.has(current.id)) undo.set(current.id, b); }, 'Shuffled \u2014 new order shown above.');
-$('undo').onclick = () => apply(() => { RB.setOrder(db, current.id, undo.get(current.id)); undo.delete(current.id); }, 'Reverted to the original order.');
+$('shuffle').onclick = () => apply(() => { RB.shuffle(db, current.id); }, 'Shuffled \u2014 new order shown above.');
+$('undo').onclick = () => apply(() => { RB.setOrder(db, current.id, RB.order(baseline, current.id)); }, 'Reverted to the original order.');
 $('back').onclick = () => { renderList(); show('list'); };
 
 $('save').onclick = async () => {
