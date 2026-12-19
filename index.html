@@ -50,6 +50,9 @@ button{font:inherit;color:inherit;cursor:pointer;touch-action:manipulation;-webk
 .big{display:block;width:100%;border:0;border-radius:14px;background:var(--ac);color:var(--ac-tx);font-weight:650;font-size:17px;padding:15px 18px;transition:transform .08s,filter .15s}
 .big:active{transform:scale(.98)} .big:disabled{filter:grayscale(1) opacity(.5)}
 .big.alt{background:none;border:1px solid var(--bd);color:var(--tx)}
+.open.alt2{margin-top:12px}
+.open.alt2 p{margin-bottom:14px}
+body.drag .open{outline:2px dashed var(--ac);outline-offset:-2px}
 .open .big+.big{margin-top:10px}
 .err{color:var(--bad);margin:14px 0 0;font-size:14px}
 .open .msg{color:var(--tx);margin:16px 0 0;font-size:14px;font-variant-numeric:tabular-nums}
@@ -70,6 +73,11 @@ button{font:inherit;color:inherit;cursor:pointer;touch-action:manipulation;-webk
     <div class="msg" id="openMsg" role="status" hidden><div class="track"><div class="fill" id="bar"></div></div><span id="stepLabel"></span></div>
     <p class="err" id="openErr" hidden></p>
     <button class="big alt" id="reload" hidden>Reload page</button>
+  </div>
+  <div class="open alt2" id="xmlBox" hidden>
+    <p><b>Or shuffle a playlist in rekordbox itself.</b> In rekordbox choose File &rsaquo; Export Collection in xml format, then open that file here.</p>
+    <button class="big alt" id="pickXml">Open rekordbox collection (.xml)</button>
+    <input type="file" id="xmlFile" accept=".xml,text/xml,application/xml" hidden>
   </div>
   <p class="fine" id="modeNote"></p>
 </section>
@@ -460,6 +468,84 @@ function olView() {
   };
 }
 
+// ---- rekordbox's own library, via its collection export -------------------------------
+// Browsers aren't allowed into the folder where rekordbox keeps its database, so the route in
+// is the file rekordbox itself writes (File > Export Collection in xml format) and the route
+// back is a playlist file rekordbox imports (File > Import > Import Playlist). Nothing inside
+// rekordbox changes until that import.
+let xml = null;                         // { tracks: Map, lists: [...], orders: Map(playlist id -> track ids) }
+function parseCollection(text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  if (doc.querySelector('parsererror') || !doc.querySelector('DJ_PLAYLISTS')) throw new Error('That isn\u2019t a rekordbox collection export. In rekordbox use File \u203a Export Collection in xml format.');
+  const tracks = new Map(), byLocation = new Map();
+  for (const t of doc.querySelectorAll('COLLECTION > TRACK')) {
+    const loc = t.getAttribute('Location') || '';
+    let path = loc.replace(/^file:\/\/(localhost)?/i, '');
+    try { path = decodeURIComponent(path); } catch (e) {}
+    if (/^\/[A-Za-z]:\//.test(path)) path = path.slice(1);                    // "/C:/Music" -> "C:/Music"
+    if (/^[A-Za-z]:\//.test(path)) path = path.replace(/\//g, '\\');           // Windows wants backslashes
+    const id = t.getAttribute('TrackID');
+    tracks.set(id, { title: t.getAttribute('Name') || '', artist: t.getAttribute('Artist') || '', secs: +t.getAttribute('TotalTime') || 0, file: path });
+    byLocation.set(loc, id);
+  }
+  const lists = [], orders = new Map(); let next = 1;
+  (function walk(node, depth, parent) {
+    for (const n of node.children) {
+      if (n.tagName !== 'NODE') continue;
+      const id = next++, name = n.getAttribute('Name') || '';
+      if (n.getAttribute('Type') === '0') { lists.push({ id, parent, name, folder: true, depth, count: 0 }); walk(n, depth + 1, id); continue; }
+      const byKey = n.getAttribute('KeyType') === '1' ? byLocation : null;
+      const ids = [...n.children].filter(c => c.tagName === 'TRACK').map(c => byKey ? byKey.get(c.getAttribute('Key')) : c.getAttribute('Key')).filter(k => tracks.has(k));
+      orders.set(id, ids); lists.push({ id, parent, name, folder: false, depth, count: ids.length });
+    }
+  })(doc.querySelector('PLAYLISTS > NODE') || doc.createElement('x'), 0, 0);
+  return { tracks, lists, orders };
+}
+const xmlView = () => ({
+  kind: 'xml', playlists: xml.lists,
+  order: pid => xml.orders.get(pid) || [], track: id => xml.tracks.get(id),
+  setOrder: (pid, ids) => { xml.orders.set(pid, ids.slice()); },
+});
+function loadCollection(text) {
+  xml = parseCollection(text);
+  ++loadId; db = null; ol = null; olJob = baselineJob = null; handle = null; backupDir = null; olBroken = null; music = null;
+  stopPreview(); dirty.clear(); current = null; saveFailed = false; $('restore').hidden = true;
+  base = { xml: new Map([...xml.orders].map(([k, v]) => [k, v.slice()])) };
+  lib = xmlView();
+  $('libNote').textContent = 'Playlists from your rekordbox collection. Shuffle one, save the playlist file, then import it in rekordbox. Nothing in rekordbox changes until you import.';
+  renderList(); show('list');
+}
+// The current order as a playlist file rekordbox can import (extended M3U, UTF-8).
+function playlistFile(pid) {
+  const lines = ['#EXTM3U'];
+  for (const id of lib.order(pid)) { const t = lib.track(id); lines.push('#EXTINF:' + (t.secs || -1) + ',' + (t.artist ? t.artist + ' - ' : '') + t.title, t.file); }
+  return lines.join('\r\n') + '\r\n';
+}
+$('pickXml').onclick = () => $('xmlFile').click();
+$('xmlFile').onchange = e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (f) opening(async () => { step(4, 'Reading the collection\u2026'); try { loadCollection(await f.text()); } catch (err) { openErr(err.message || 'Could not read that file.'); } });
+};
+// Desktop: drop the USB drive (or its PIONEER folder), or the collection .xml, anywhere on the page.
+addEventListener('dragover', e => { if ($('vOpen').hidden) return; e.preventDefault(); document.body.classList.add('drag'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('drag'); });
+addEventListener('drop', e => {
+  document.body.classList.remove('drag');
+  if ($('vOpen').hidden) return;
+  e.preventDefault();
+  const item = [...(e.dataTransfer && e.dataTransfer.items || [])].find(i => i.kind === 'file');
+  if (!item) return;
+  const file = item.getAsFile && item.getAsFile(), asHandle = item.getAsFileSystemHandle ? item.getAsFileSystemHandle() : Promise.resolve(null);
+  opening(async () => {
+    try {
+      const h = await asHandle.catch(() => null);
+      if (h && h.kind === 'directory' && canDir) return await useSource(h);
+      if (file && /\.xml$/i.test(file.name)) { step(4, 'Reading the collection\u2026'); return loadCollection(await file.text()); }
+      openErr('Drop the USB drive (or its PIONEER folder), or a rekordbox collection .xml file.');
+    } catch (err) { openErr(err.notFound || err.stalled ? err.message : 'Couldn\u2019t open that (' + (err.message || err.name) + ').'); }
+  });
+});
+
 // ---- backups -----------------------------------------------------------------------------
 // Backups never go on the USB. The untouched files are kept in this browser's storage (newest
 // 3 libraries). `base` is that backup, opened: Revert restores a playlist's order from it, and
@@ -470,6 +556,7 @@ const OLD_USB_BACKUP = 'export-backup-before-shuffle.pdb';   // written by an ea
 const KEEP = 3;
 function baseOrder(pid) {
   if (!base || !lib) return null;
+  if (lib.kind === 'xml') return base.xml.get(pid) || null;
   if (lib.kind === 'ol') return base.ol ? OL.entries(base.ol, pid).map(e => e.id) : null;
   return base.pdb ? RB.order(base.pdb, pid) : null;
 }
@@ -511,12 +598,18 @@ const dirty = new Set();     // playlists changed since the last save (download 
 
 window.claude?.use?.('downloads').then(d => { downloads = d; }).catch(() => {});
 
-const VERSION = 'v14';
+const VERSION = 'v15';
 $('modeNote').textContent = (canInPlace
   ? 'Changes are written straight to the USB each time you shuffle. Eject the drive safely when you\u2019re done.'
   : 'After shuffling you\u2019ll save a new copy of the file, then replace the old one on the USB with it.') + ' \u00b7 ' + VERSION;
 
-if (canDir) { $('pathHint').hidden = true; $('lead').innerHTML = '<b>Plug in your USB</b>, then choose the <b>PIONEER</b> folder on it.'; }
+const isAndroid = /Android/i.test(navigator.userAgent);
+if (canDir) {
+  $('pathHint').hidden = true;
+  $('lead').innerHTML = isAndroid ? '<b>Plug in your USB</b>, then choose the <b>PIONEER</b> folder on it.' : '<b>Plug in your USB</b>, then choose the drive, or drag it from your file manager onto this page.';
+  if (!isAndroid) $('pickDir').textContent = 'Choose USB drive';
+}
+$('xmlBox').hidden = isAndroid;
 
 function status(msg, kind) { const s = $('status'); s.textContent = msg || ''; s.className = 'status' + (kind ? ' ' + kind : ''); }
 
@@ -550,7 +643,7 @@ function offerLast(rec) {
 }
 offerLast(null);
 const isPioneer = h => !!h && h.kind === 'directory' && (h.name || '').toLowerCase() === 'pioneer';
-if (canInPlace) idb('readonly', s => s.get('handle')).then(h => { const src = h && (h.kind ? h : h.source); if (canDir ? isPioneer(src) : src) offerLast(h); }).catch(() => {});
+if (canInPlace) idb('readonly', s => s.get('handle')).then(h => { const src = h && (h.kind ? h : h.source); if (canDir ? (isAndroid ? isPioneer(src) : src && src.kind === 'directory') : src) offerLast(h); }).catch(() => {});
 
 // ---- finding the library on the drive -------------------------------------------------
 // Android answers folder lookups on USB drives slowly (sometimes tens of seconds right after
@@ -659,7 +752,7 @@ async function useSource(source, known) {
     found = source.kind === 'directory' ? await findPdb(source, msg => step(3, msg)) : { file: source, dir: null, root: null };
   }
   const fh = found && found.file;
-  if (!fh) { const e = new Error('No rekordbox library found in that PIONEER folder. Is this a rekordbox-exported USB?'); e.notFound = true; throw e; }
+  if (!fh) { const e = new Error((isAndroid ? 'No rekordbox library found in that PIONEER folder.' : 'No rekordbox library found there. Choose the USB drive that has a PIONEER folder on it.') + ' Is this a rekordbox-exported USB?'); e.notFound = true; throw e; }
   step(4, 'Opening export.pdb\u2026');
   if (!file) file = await within(fh.getFile(), LOOKUP_MS, 'Android (opening export.pdb on the USB)');
   const mb = (file.size / 1048576).toFixed(1) + ' MB';
@@ -682,14 +775,14 @@ $('last').onclick = () => opening(async () => {
   catch (e) {
     if (e.notFound) return openErr(e.message);
     offerLast(null); idb('readwrite', s => s.delete('handle')).catch(() => {});
-    openErr(e.stalled ? 'Stalled: ' + e.message + '. Close any other tabs of this page, unplug the USB, plug it back in, wait 10 seconds and try again.' : 'Couldn\u2019t reopen it (' + (e.message || e.name) + '). Is the USB plugged in? Tap Choose PIONEER folder.');
+    openErr(e.stalled ? 'Stalled: ' + e.message + '. Close any other tabs of this page, unplug the USB, plug it back in, wait 10 seconds and try again.' : 'Couldn\u2019t reopen it (' + (e.message || e.name) + '). Is the USB plugged in? Choose it again.');
   }
 });
 $('pickDir').onclick = () => opening(async () => {
   try {
-    step(1, 'Open the USB, tap the PIONEER folder, then \u201cUse this folder\u201d\u2026');
+    step(1, isAndroid ? 'Open the USB, tap the PIONEER folder, then \u201cUse this folder\u201d\u2026' : 'Choose the USB drive in the window that opened\u2026');
     const picked = await showDirectoryPicker({ mode: 'readwrite', id: 'rekordbox-usb' });
-    if (!isPioneer(picked)) return openErr('That was \u201c' + (picked.name || 'the top of the drive') + '\u201d. Open the USB and choose the folder named PIONEER.');
+    if (isAndroid && !isPioneer(picked)) return openErr('That was \u201c' + (picked.name || 'the top of the drive') + '\u201d. Open the USB and choose the folder named PIONEER.');
     await useSource(picked);
   } catch (e) {
     if (e.name === 'AbortError') return;
@@ -801,7 +894,7 @@ function renderTracks(flash) {
   });
   if (ids.length > MAX) { const li = document.createElement('li'); li.className = 'more'; li.textContent = '+ ' + (ids.length - MAX) + ' more'; ol.append(li); }
   ol.classList.toggle('flash', !!flash);
-  $('pvEnable').hidden = !(canDir && !music && ids.some(id => (lib.track(id) || {}).path));
+  $('pvEnable').hidden = !(canDir && lib.kind !== 'xml' && !music && ids.some(id => (lib.track(id) || {}).path));
   paintPreview();
   $('shuffle').disabled = ids.length < 2;
   $('shuffle').textContent = changed(current.id) ? 'Shuffle again' : 'Shuffle';
@@ -1054,8 +1147,9 @@ async function writeOnce() {
   }
 }
 function saveState() {
-  $('saveBar').hidden = !(!$('vOpen').hidden ? false : handle ? saveFailed : dirty.size);
-  $('save').textContent = handle ? 'Retry saving to USB' : 'Save file';
+  const isXml = lib && lib.kind === 'xml';
+  $('saveBar').hidden = !(!$('vOpen').hidden ? false : isXml ? !$('vDetail').hidden && current && changed(current.id) : handle ? saveFailed : dirty.size);
+  $('save').textContent = isXml ? 'Save playlist file for rekordbox' : handle ? 'Retry saving to USB' : 'Save file';
 }
 async function flush() {
   if (writing) { queued = true; return; }
@@ -1077,7 +1171,7 @@ addEventListener('beforeunload', e => { if (writing) { e.preventDefault(); e.ret
 // Before the first change to a library that has no backup yet: keep the untouched file in
 // this browser's storage. Nothing extra is written to the USB.
 async function ensureBackup() {
-  if (base) return '';
+  if (base || lib.kind === 'xml') return '';
   const bytes = db.dv.buffer.slice(0), olBytes = ol ? ol.raw : null;
   base = { pdb: RB.parse(bytes), olBytes, ol: lib.kind === 'ol' ? await OL.open(olBytes, await loadSql()) : null };
   backupJob = storeBackup(bytes, olBytes).catch(() => { backupFailed = true; });
@@ -1102,6 +1196,7 @@ async function apply(change, doneMsg, isRevert) {
     let note = await ensureBackup();
     change(pid);
     renderTracks(true);
+    if (lib.kind === 'xml') { saveState(); status(doneMsg + (changed(pid) ? ' Like it? Save the playlist file below.' : ''), 'ok'); return; }
     if (!handle) { dirty.add(pid); saveState(); status(doneMsg + ' Tap Save file when you\u2019re done.' + note, 'ok'); return; }
     let r = 'failed';
     try { r = await mirror(pid, isRevert); } catch (e) {}
@@ -1116,7 +1211,22 @@ $('shuffle').onclick = () => apply(pid => lib.setOrder(pid, shuffled(lib.order(p
 $('undo').onclick = () => apply(pid => lib.setOrder(pid, baseOrder(pid)), 'Reverted to the original order.', true);
 $('back').onclick = () => { stopPreview(); renderList(); show('list'); };
 
+async function saveOut(name, text) {
+  if (downloads) return downloads.save({ filename: name.replace(/\.m3u8$/, '') + '.zip', data: RB.zip(name, new TextEncoder().encode(text)) });
+  if (framed) throw new Error('saving isn\u2019t available in this view; open the page in a browser');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: 'audio/x-mpegurl' })); a.download = name;
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
 $('save').onclick = async () => {
+  if (lib && lib.kind === 'xml') {
+    const name = (current.name || 'Playlist').replace(/[\\/:*?"<>|]+/g, ' ').trim() + ' (shuffled).m3u8';
+    try {
+      await saveOut(name, playlistFile(current.id));
+      status('Saved \u201c' + name + '\u201d. In rekordbox: File \u203a Import \u203a Import Playlist, and pick that file. It arrives as a new playlist with this order.', 'ok');
+    } catch (e) { status(e && e.code === 'declined' ? 'Save cancelled.' : 'Couldn\u2019t save (' + ((e && e.message) || 'unknown error') + ').', 'bad'); }
+    return;
+  }
   if (handle) return flush();
   const bytes = new Uint8Array(db.dv.buffer);
   try {
