@@ -20,7 +20,7 @@
 }}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-text-size-adjust:100%}
-button{font:inherit;color:inherit;cursor:pointer}
+button{font:inherit;color:inherit;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;user-select:none}
 [hidden]{display:none!important}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
@@ -52,6 +52,11 @@ button{font:inherit;color:inherit;cursor:pointer}
 .big.alt{background:none;border:1px solid var(--bd);color:var(--tx)}
 .open .big+.big{margin-top:10px}
 .err{color:var(--bad);margin:14px 0 0;font-size:14px}
+.open .msg{display:flex;gap:10px;align-items:center;color:var(--tx);margin:14px 0 0;font-size:14px}
+.open .msg::before{content:"";width:14px;height:14px;flex:none;border-radius:50%;border:2px solid var(--bd);border-top-color:var(--ac);animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(1turn)}}
+.busy .big{opacity:.45;pointer-events:none}
+.open .err+.big{margin-top:12px}
 .fine{font-size:13px;color:var(--mu);margin:16px 4px}
 </style>
 <section id="vOpen">
@@ -62,7 +67,9 @@ button{font:inherit;color:inherit;cursor:pointer}
     <button class="big" id="pickDir" hidden>Choose USB drive</button>
     <button class="big" id="pick">Open export.pdb</button>
     <input type="file" id="file" hidden>
+    <p class="msg" id="openMsg" role="status" hidden></p>
     <p class="err" id="openErr" hidden></p>
+    <button class="big alt" id="reload" hidden>Reload page</button>
   </div>
   <p class="fine" id="modeNote"></p>
 </section>
@@ -307,40 +314,50 @@ async function storeBackup(bytes) {
   const rest = await getBackups();
   await idb('readwrite', s => s.put([{ at: Date.now(), bytes }, ...rest].slice(0, KEEP), 'backups'));
 }
-async function findBaseline() {
-  baseline = null;
+async function findBaseline(id) {
+  const mine = db; let found = null;
   for (const b of await getBackups()) {
-    try { if (b.bytes.byteLength !== db.dv.byteLength) continue; const d = RB.parse(b.bytes); if (sameLibrary(db, d)) { baseline = d; break; } } catch (e) {}
+    try { if (b.bytes.byteLength !== mine.dv.byteLength) continue; const d = RB.parse(b.bytes); if (sameLibrary(mine, d)) { found = d; break; } } catch (e) {}
   }
+  if (id !== loadId) return;
+  if (found) baseline = found;
   // An earlier version left a backup file on the USB: keep it as the backup if it still matches, then remove it.
-  if (backupDir) try {
-    const old = await backupDir.getFileHandle(OLD_USB_BACKUP);
-    if (!baseline) try {
-      const bytes = await (await old.getFile()).arrayBuffer(), d = RB.parse(bytes);
-      if (sameLibrary(db, d)) { await storeBackup(bytes); baseline = d; }
-    } catch (e) { if (!baseline) throw e; }
-    await backupDir.removeEntry(OLD_USB_BACKUP);
+  const dir = backupDir;
+  if (dir) try {
+    const old = await within(dir.getFileHandle(OLD_USB_BACKUP), 8000, 'USB');
+    if (!found) {
+      const bytes = await within((await old.getFile()).arrayBuffer(), 60000, 'USB'), d = RB.parse(bytes);
+      if (sameLibrary(mine, d)) { await storeBackup(bytes); if (id === loadId && !baseline) baseline = d; }
+    }
+    await within(dir.removeEntry(OLD_USB_BACKUP), 8000, 'USB');
   } catch (e) {}
 }
 const dirty = new Set();     // playlists changed since the last save (download mode)
 
 window.claude?.use?.('downloads').then(d => { downloads = d; }).catch(() => {});
 
-$('modeNote').textContent = canInPlace
+const VERSION = 'v7';
+$('modeNote').textContent = (canInPlace
   ? 'Changes are written straight to the USB each time you shuffle. Eject the drive safely when you\u2019re done.'
-  : 'After shuffling you\u2019ll save a new copy of the file, then replace the old one on the USB with it.';
+  : 'After shuffling you\u2019ll save a new copy of the file, then replace the old one on the USB with it.') + ' \u00b7 ' + VERSION;
 
 if (canDir) { $('pathHint').hidden = true; $('lead').innerHTML = '<b>Plug in your USB</b>, then choose the drive. The rekordbox library on it is found automatically.'; }
 
 function status(msg, kind) { const s = $('status'); s.textContent = msg || ''; s.className = 'status' + (kind ? ' ' + kind : ''); }
 
 // Remember the picked drive (or file) between visits so reopening is a single tap.
-const idb = (mode, fn) => new Promise((res, rej) => {
+// Rejects if a browser/USB call hasn't answered in time, so nothing can leave the page stuck.
+function within(promise, ms, what) {
+  let t;
+  const stall = new Promise((_, rej) => { t = setTimeout(() => { const e = new Error(what + ' didn\u2019t respond'); e.stalled = true; rej(e); }, ms); });
+  return Promise.race([promise, stall]).finally(() => clearTimeout(t));
+}
+const idb = (mode, fn) => within(new Promise((res, rej) => {
   const o = indexedDB.open('rbshuffle', 1);
   o.onupgradeneeded = () => o.result.createObjectStore('kv');
-  o.onerror = () => rej(o.error);
-  o.onsuccess = () => { try { const tx = o.result.transaction('kv', mode), r = fn(tx.objectStore('kv')); tx.oncomplete = () => res(r.result); tx.onerror = () => rej(tx.error); } catch (e) { rej(e); } };
-});
+  o.onerror = () => rej(o.error); o.onblocked = () => rej(new Error('storage blocked'));
+  o.onsuccess = () => { try { const tx = o.result.transaction('kv', mode), r = fn(tx.objectStore('kv')); tx.oncomplete = () => res(r.result); tx.onerror = tx.onabort = () => rej(tx.error || new Error('storage aborted')); } catch (e) { rej(e); } };
+}), 8000, 'Browser storage');
 let saved = null, pendingDir = null;
 function offerLast(h) {
   saved = h; $('last').hidden = !h;
@@ -373,58 +390,95 @@ async function findPdb(dir) {
   return null;
 }
 
+// One open action at a time, with visible progress, so taps never pile up behind a slow USB.
+let busy = false;
+function step(msg) { $('openMsg').textContent = msg || ''; $('openMsg').hidden = !msg; }
+async function opening(fn) {
+  if (busy) return;
+  busy = true; $('openErr').hidden = true; $('reload').hidden = true; $('vOpen').classList.add('busy');
+  try { await fn(); } finally { busy = false; step(''); $('vOpen').classList.remove('busy'); }
+}
+function openErr(msg, offerReload) { $('openErr').textContent = msg; $('openErr').hidden = false; $('reload').hidden = !offerReload; }
+$('reload').onclick = () => location.reload();
+
 // source = what the user picked (drive folder or the file itself); it is what gets remembered.
 async function useSource(source) {
   let ok = true;
-  try { ok = (await source.requestPermission({ mode: 'readwrite' })) === 'granted'; } catch (e) {}
-  const found = source.kind === 'directory' ? await findPdb(source) : { file: source, dir: null };
+  step('Waiting for permission to edit the USB\u2026');
+  try { ok = (await within(source.requestPermission({ mode: 'readwrite' }), 90000, 'The permission prompt')) === 'granted'; }
+  catch (e) { if (e.stalled) throw e; }
+  step('Looking for the rekordbox library\u2026');
+  const found = source.kind === 'directory' ? await within(findPdb(source), 30000, 'The USB (finding the library)') : { file: source, dir: null };
   const fh = found && found.file;
   if (!fh) { const e = new Error('No rekordbox library found there. Choose the USB drive itself (the folder that contains PIONEER).'); e.notFound = true; throw e; }
-  const file = await fh.getFile();
+  step('Reading the library from the USB\u2026');
+  const file = await within(fh.getFile(), 30000, 'The USB (opening export.pdb)');
+  const buf = await within(file.arrayBuffer(), 120000, 'The USB (reading export.pdb)');
   handle = ok ? fh : null; pendingDir = ok ? found.dir : null;
   if (ok) { idb('readwrite', s => s.put(source, 'handle')).catch(() => {}); offerLast(source); }
-  await load(file);
+  load(buf, file.name);
   if (!ok && db) status('No permission to write to this file, so you\u2019ll save a copy instead.', 'bad');
 }
-function openErr(msg) { $('openErr').textContent = msg; $('openErr').hidden = false; }
+const pickerStuck = e => /already active/i.test((e && e.message) || '');
+const STUCK = 'Chrome still has an earlier file picker open in the background. Reload the page, then try again.';
 
-$('last').onclick = async () => {
-  $('openErr').hidden = true;
+$('last').onclick = () => opening(async () => {
   try { await useSource(saved); }
   catch (e) {
+    if (e.notFound) return openErr(e.message);
     offerLast(null); idb('readwrite', s => s.delete('handle')).catch(() => {});
-    openErr('Couldn\u2019t reopen it. Is the USB plugged in? Choose it again.');
+    openErr(e.stalled ? 'Reopening stalled: ' + e.message + '. Tap Choose USB drive and pick it again.' : 'Couldn\u2019t reopen it (' + (e.message || e.name) + '). Is the USB plugged in? Tap Choose USB drive.');
   }
-};
-$('pickDir').onclick = async () => {
-  $('openErr').hidden = true;
-  try { await useSource(await showDirectoryPicker({ mode: 'readwrite', id: 'rekordbox-usb' })); }
-  catch (e) { if (e.name !== 'AbortError') openErr(e.notFound ? e.message : 'Couldn\u2019t open that folder (' + (e.message || e.name) + '). Try \u201cPick export.pdb myself\u201d.'); }
-};
-$('pick').onclick = async () => {
-  $('openErr').hidden = true;
-  if (!canInPlace) return $('file').click();
+});
+$('pickDir').onclick = () => opening(async () => {
   try {
-    const [h] = await showOpenFilePicker({ multiple: false });
-    await useSource(h);
-  } catch (e) { if (e.name !== 'AbortError') { handle = null; $('file').click(); } }
+    step('Choose the USB drive, then tap \u201cUse this folder\u201d\u2026');
+    await useSource(await showDirectoryPicker({ mode: 'readwrite', id: 'rekordbox-usb' }));
+  } catch (e) {
+    if (e.name === 'AbortError') return;
+    if (pickerStuck(e)) return openErr(STUCK, true);
+    openErr(e.notFound ? e.message : e.stalled ? e.message + '. Unplug and replug the USB, then try again.' : 'Couldn\u2019t open that folder (' + (e.message || e.name) + '). Try \u201cPick export.pdb myself\u201d.');
+  }
+});
+$('pick').onclick = () => {
+  if (!canInPlace) return $('file').click();
+  opening(async () => {
+    try {
+      step('Pick export.pdb\u2026');
+      const [h] = await showOpenFilePicker({ multiple: false });
+      await useSource(h);
+    } catch (e) {
+      if (e.name === 'AbortError') return;
+      if (pickerStuck(e)) return openErr(STUCK, true);
+      openErr(e.stalled ? e.message + '. Unplug and replug the USB, then try again.' : 'Couldn\u2019t open that file (' + (e.message || e.name) + ').');
+    }
+  });
 };
-$('file').onchange = e => { handle = null; pendingDir = null; if (e.target.files[0]) load(e.target.files[0]); e.target.value = ''; };
+$('file').onchange = e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (f) opening(async () => {
+    handle = null; pendingDir = null; step('Reading the library\u2026');
+    try { load(await within(f.arrayBuffer(), 120000, 'Reading the file'), f.name); } catch (err) { openErr(err.message || 'Could not read that file.'); }
+  });
+};
 $('reopen').onclick = () => { show('open'); };
 
-async function load(file) {
+// Shows the playlists straight away; the backup lookup runs in the background (baselineJob).
+let baselineJob = null, loadId = 0;
+function load(buf, name) {
   try {
-    fileName = /\.pdb$/i.test(file.name) ? file.name : 'export.pdb';
-    const buf = await file.arrayBuffer();
     db = RB.parse(buf);
-    backupDir = handle ? pendingDir : null;
-    dirty.clear(); current = null;
-    await findBaseline();
-    renderList(); show('list');
-  } catch (e) {
-    db = null; show('open');
-    $('openErr').textContent = e.message || 'Could not read that file.'; $('openErr').hidden = false;
-  }
+  } catch (e) { db = null; show('open'); openErr(e.message || 'Could not read that file.'); return; }
+  fileName = /\.pdb$/i.test(name || '') ? name : 'export.pdb';
+  backupDir = handle ? pendingDir : null; baseline = null;
+  dirty.clear(); current = null; saveFailed = false; backupJob = null; backupFailed = false;
+  const id = ++loadId;
+  baselineJob = findBaseline(id).catch(() => {}).then(() => {
+    if (id !== loadId) return;
+    baselineJob = null;
+    if (!$('vList').hidden) renderList(); else if (!$('vDetail').hidden && current) renderTracks(false);
+  });
+  renderList(); show('list');
 }
 
 function show(view) {
@@ -434,8 +488,8 @@ function show(view) {
   $('title').textContent = view === 'detail' ? current.name : view === 'list' ? 'Pick a playlist' : 'Rekordbox USB Shuffle';
   $('dock').hidden = view === 'open';
   $('shuffleBar').hidden = view !== 'detail';
-  $('saveBar').hidden = !(view !== 'open' && dirty.size && !handle);
-  if (view === 'list') status(dirty.size && !handle ? dirty.size + (dirty.size === 1 ? ' playlist' : ' playlists') + ' changed, not saved yet.' : '');
+  saveState();
+  if (view === 'list' && !writing && !saveFailed) status(dirty.size && !handle ? dirty.size + (dirty.size === 1 ? ' playlist' : ' playlists') + ' changed, not saved yet.' : '');
   if (view !== 'open') scrollTo(0, 0);
 }
 
@@ -453,7 +507,7 @@ function renderList() {
       const ct = document.createElement('span'); ct.className = 'ct'; ct.textContent = p.count + (p.count === 1 ? ' track' : ' tracks');
       if (changed(p.id)) { const d = document.createElement('span'); d.className = 'dot'; d.title = 'Shuffled'; el.append(d); }
       el.append(nm, ct);
-      el.onclick = () => { current = p; renderTracks(false); show('detail'); status(''); };
+      el.onclick = () => { current = p; renderTracks(false); show('detail'); if (!writing && !saveFailed) status(''); };
     }
     box.append(el);
   }
@@ -480,36 +534,66 @@ function renderTracks(flash) {
   $('undo').hidden = !changed(current.id);
 }
 
-async function writeInPlace() {
-  const w = await handle.createWritable();
-  await w.write(new Uint8Array(db.dv.buffer)); await w.close();
+// ---- saving to the USB --------------------------------------------------------------
+// Writing the file to a USB stick can take seconds, so it runs in the background: buttons
+// stay live, taps change the order on screen at once, and only the newest order is written
+// (taps made during a write are folded into one follow-up write).
+let writing = false, queued = false, saveFailed = false, lastMsg = '', backupJob = null, backupFailed = false;
+const SLOW_MS = 60000;
+
+async function put(h, data) {
+  let timer;
+  const slow = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('the USB stopped responding')), SLOW_MS); });
+  try { await Promise.race([(async () => { const w = await h.createWritable(); await w.write(data); await w.close(); })(), slow]); }
+  finally { clearTimeout(timer); }
 }
+async function writeOnce() {
+  const data = new Uint8Array(db.dv.buffer).slice();   // snapshot, so later taps can't change it mid-write
+  try { await put(handle, data); }
+  catch (e) {
+    // The browser may replace the file when it saves, which can leave our reference stale: look it up again.
+    const h = backupDir && await child(backupDir, 'export.pdb', false);
+    if (!h) throw e;
+    handle = h; await put(h, data);
+  }
+}
+function saveState() {
+  $('saveBar').hidden = !(!$('vOpen').hidden ? false : handle ? saveFailed : dirty.size);
+  $('save').textContent = handle ? 'Retry saving to USB' : 'Save file';
+}
+async function flush() {
+  if (writing) { queued = true; return; }
+  writing = true; saveFailed = false; saveState();
+  try {
+    if (backupJob) await backupJob;
+    do { queued = false; status(lastMsg + ' Saving to the USB\u2026 keep it plugged in.'); await writeOnce(); } while (queued);
+    status(lastMsg + ' Saved to the USB.' + (backupFailed ? ' Couldn\u2019t store a backup; Revert works until you close this page.' : ''), 'ok');
+  } catch (e) {
+    saveFailed = true;
+    status('Not saved to the USB yet (' + (e.message || e.name) + '). The USB still has the previous order.', 'bad');
+  }
+  writing = false; saveState();
+}
+addEventListener('beforeunload', e => { if (writing) { e.preventDefault(); e.returnValue = ''; } });
 
 // Before the first change to a library that has no backup yet: keep the untouched file in
 // this browser's storage. Nothing extra is written to the USB.
-async function ensureBackup() {
+function ensureBackup() {
   if (baseline) return '';
   const bytes = db.dv.buffer.slice(0);
   baseline = RB.parse(bytes);
-  try { await storeBackup(bytes); return ' Original backed up on this device, not on the USB.'; }
-  catch (e) { return ' Couldn\u2019t store a backup; Revert works until you close this page.'; }
+  backupJob = storeBackup(bytes).catch(() => { backupFailed = true; });
+  return ' Original backed up on this device.';
 }
 
 async function apply(change, doneMsg) {
-  const pid = current.id, before = RB.order(db, pid);
-  $('shuffle').disabled = $('undo').disabled = true;
-  const note = await ensureBackup();
-  $('undo').disabled = false;
+  if (baselineJob) { status('Checking for an earlier backup\u2026'); await baselineJob; }
+  const note = ensureBackup();
   change();
   renderTracks(true);
-  if (!handle) { dirty.add(pid); $('saveBar').hidden = false; $('shuffle').disabled = false; status(doneMsg + ' Tap Save file when you\u2019re done.' + note, 'ok'); return; }
-  $('shuffle').disabled = true; status('Writing to USB\u2026');
-  try { await writeInPlace(); status(doneMsg + ' Saved to the USB.' + note, 'ok'); }
-  catch (e) {
-    RB.setOrder(db, pid, before); renderTracks(false);
-    status('Couldn\u2019t write to the USB (' + (e.message || e.name) + '). Nothing was changed. Go back, tap Change file and pick it again.', 'bad');
-  }
-  $('shuffle').disabled = RB.order(db, pid).length < 2;
+  if (!handle) { dirty.add(current.id); saveState(); status(doneMsg + ' Tap Save file when you\u2019re done.' + note, 'ok'); return; }
+  lastMsg = doneMsg + note;
+  flush();
 }
 
 $('shuffle').onclick = () => apply(() => { RB.shuffle(db, current.id); }, 'Shuffled \u2014 new order shown above.');
@@ -517,6 +601,7 @@ $('undo').onclick = () => apply(() => { RB.setOrder(db, current.id, RB.order(bas
 $('back').onclick = () => { renderList(); show('list'); };
 
 $('save').onclick = async () => {
+  if (handle) return flush();
   const bytes = new Uint8Array(db.dv.buffer);
   try {
     if (downloads) {
