@@ -51,6 +51,9 @@ button{font:inherit;color:inherit;cursor:pointer;touch-action:manipulation;-webk
 .big:active{transform:scale(.98)} .big:disabled{filter:grayscale(1) opacity(.5)}
 .big.alt{background:none;border:1px solid var(--bd);color:var(--tx)}
 .open.alt2{margin-top:12px}
+a.big{display:block;text-align:center;text-decoration:none}
+.open .fine{margin:12px 0 0}
+.open .fine a{color:inherit}
 .open.alt2 p{margin-bottom:14px}
 body.drag .open{outline:2px dashed var(--ac);outline-offset:-2px}
 .open .big+.big{margin-top:10px}
@@ -73,6 +76,11 @@ body.drag .open{outline:2px dashed var(--ac);outline-offset:-2px}
     <div class="msg" id="openMsg" role="status" hidden><div class="track"><div class="fill" id="bar"></div></div><span id="stepLabel"></span></div>
     <p class="err" id="openErr" hidden></p>
     <button class="big alt" id="reload" hidden>Reload page</button>
+  </div>
+  <div class="open alt2" id="appBox" hidden>
+    <p><b>Or get the desktop app.</b> It finds your rekordbox USB and rekordbox&rsquo;s own library by itself, and shuffles playlists inside rekordbox directly.</p>
+    <a class="big alt" id="appLink" href="https://tewarts.github.io/Rbshuffle/download/rbshuffle-windows.zip">Download for Windows</a>
+    <p class="fine" id="appOther"></p>
   </div>
   <div class="open alt2" id="xmlBox" hidden>
     <p><b>Or shuffle a playlist in rekordbox itself.</b> In rekordbox choose File &rsaquo; Export Collection in xml format, then open that file here.</p>
@@ -598,7 +606,7 @@ const dirty = new Set();     // playlists changed since the last save (download 
 
 window.claude?.use?.('downloads').then(d => { downloads = d; }).catch(() => {});
 
-const VERSION = 'v15';
+const VERSION = 'v16';
 $('modeNote').textContent = (canInPlace
   ? 'Changes are written straight to the USB each time you shuffle. Eject the drive safely when you\u2019re done.'
   : 'After shuffling you\u2019ll save a new copy of the file, then replace the old one on the USB with it.') + ' \u00b7 ' + VERSION;
@@ -610,6 +618,17 @@ if (canDir) {
   if (!isAndroid) $('pickDir').textContent = 'Choose USB drive';
 }
 $('xmlBox').hidden = isAndroid;
+// Desktop app download: offer the build for this computer's operating system.
+(() => {
+  const plat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent;
+  const base = 'https://tewarts.github.io/Rbshuffle/download/', mac = /mac/i.test(plat), win = /win/i.test(plat);
+  if (isAndroid || /iphone|ipad/i.test(navigator.userAgent) || !(mac || win)) return;
+  $('appBox').hidden = false;
+  $('appLink').href = base + (mac ? 'rbshuffle-mac.zip' : 'rbshuffle-windows.zip');
+  $('appLink').textContent = 'Download for ' + (mac ? 'Mac' : 'Windows');
+  const other = document.createElement('a'); other.href = base + (mac ? 'rbshuffle-windows.zip' : 'rbshuffle-mac.zip'); other.textContent = mac ? 'Windows version' : 'Mac version';
+  $('appOther').append('Unzip it and open ' + (mac ? 'Rbshuffle' : 'rbshuffle.exe') + '. ', other);
+})();
 
 function status(msg, kind) { const s = $('status'); s.textContent = msg || ''; s.className = 'status' + (kind ? ' ' + kind : ''); }
 

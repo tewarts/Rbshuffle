@@ -15,3 +15,14 @@ The new order is written straight back to the drive.
 
 - Choose the USB drive itself (or drag it onto the page); the library on it is found automatically.
 - To shuffle a playlist in rekordbox's own library: in rekordbox choose File > Export Collection in xml format, open that file on the page, shuffle a playlist, save the `.m3u8` file, then File > Import > Import Playlist in rekordbox. It arrives as a new playlist; nothing in rekordbox is changed before that.
+
+## Desktop app (Windows and Mac)
+
+Download from the page (it offers the build for your OS), or directly:
+[Windows](https://tewarts.github.io/Rbshuffle/download/rbshuffle-windows.zip) ·
+[Mac](https://tewarts.github.io/Rbshuffle/download/rbshuffle-mac.zip).
+
+- Finds plugged-in rekordbox USBs and rekordbox's own library by itself and opens a page in your browser (served only to your own computer).
+- Shuffles playlists on the USB (both libraries) or directly in rekordbox's collection. rekordbox must be closed while its collection is changed.
+- Before the first change of a session it copies the library file into `rbshuffle/backups` in your user config folder (newest 5 kept), and it remembers each playlist's original order so Revert works later.
+- Source is in `desktop/` (Go, no C compiler needed): `cd desktop && go build`.

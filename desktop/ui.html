@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rbshuffle</title>
+<style>
+:root{
+  --bg:oklch(0.97 0.004 260); --s1:oklch(1 0 0); --s2:oklch(0.94 0.006 260);
+  --tx:oklch(0.22 0.02 260); --mu:oklch(0.50 0.02 260);
+  --ac:oklch(0.72 0.19 135); --ac-tx:oklch(0.20 0.05 135); --bad:oklch(0.55 0.19 25);
+  --bd:rgb(0 0 0 / 0.12); --r:20px; --pad:6px;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:oklch(0.17 0.012 260); --s1:oklch(0.22 0.014 260); --s2:oklch(0.28 0.016 260);
+  --tx:oklch(0.95 0.005 260); --mu:oklch(0.72 0.015 260);
+  --ac:oklch(0.86 0.19 130); --ac-tx:oklch(0.20 0.05 130); --bad:oklch(0.75 0.15 25);
+  --bd:rgb(255 255 255 / 0.12);
+}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+button{font:inherit;color:inherit;cursor:pointer;user-select:none}
+[hidden]{display:none!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+.app{max-width:620px;margin:0 auto;min-height:100dvh;display:flex;flex-direction:column;padding:22px 16px 0}
+.top{display:flex;align-items:center;gap:10px;margin-bottom:16px}
+.top h1{font-size:18px;font-weight:650;margin:0;letter-spacing:-0.01em;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.logo{width:26px;height:26px;flex:none;color:var(--ac)}
+.ghost{background:none;border:1px solid var(--bd);border-radius:999px;padding:6px 12px;font-size:14px}
+.fine{font-size:13px;color:var(--mu);margin:0 4px 12px}
+.list{background:var(--s1);border:1px solid var(--bd);border-radius:var(--r);padding:var(--pad);margin-bottom:16px}
+.row{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:none;border:0;border-radius:calc(var(--r) - var(--pad));padding:12px}
+button.row:hover,button.row:active{background:var(--s2)}
+.row .nm{flex:1;min-width:0}
+.row .nm b{display:block;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .nm span{display:block;color:var(--mu);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .ct{color:var(--mu);font-size:13px;font-variant-numeric:tabular-nums;flex:none}
+.row .dot{width:8px;height:8px;border-radius:50%;background:var(--ac);flex:none}
+.folder{color:var(--mu);font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;padding:14px 12px 4px}
+.empty{color:var(--mu);padding:18px 12px;margin:0}
+.meta{color:var(--mu);font-size:14px;margin:-8px 2px 12px}
+.tracks{list-style:none;margin:0 0 16px;background:var(--s1);border:1px solid var(--bd);border-radius:var(--r);padding:var(--pad)}
+.tracks li{display:flex;gap:12px;align-items:baseline;padding:9px 12px;border-radius:calc(var(--r) - var(--pad))}
+.tracks li+li{box-shadow:0 -1px 0 var(--bd)}
+.tracks .n{color:var(--mu);font:13px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;width:2.4em;text-align:right;flex:none}
+.tracks .t{min-width:0;flex:1}
+.tracks .t b{display:block;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tracks .t span{display:block;color:var(--mu);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tracks.flash li{animation:in .28s both}
+@keyframes in{from{opacity:0;transform:translateY(6px)}}
+.pv{flex:none;align-self:center;position:relative;width:38px;height:38px;border-radius:50%;border:1px solid var(--bd);background:none;color:var(--tx);padding:0;transition:background .15s,color .15s}
+.pv svg{position:absolute;inset:0;margin:auto;width:16px;height:16px;transition:opacity .18s,filter .18s}
+.pv .i-pause,.pv.on .i-play{opacity:0;filter:blur(4px)}
+.pv.on .i-pause{opacity:1;filter:none}
+.pv.on{background:var(--ac);color:var(--ac-tx);border-color:transparent}
+.pv.load{animation:pulse 1s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+.dock{position:sticky;bottom:0;margin-top:auto;padding:12px 0 16px;background:linear-gradient(180deg in oklch,transparent,var(--bg) 28%)}
+.rowb{display:flex;gap:10px}
+.big{flex:1;border:0;border-radius:14px;background:var(--ac);color:var(--ac-tx);font-weight:650;font-size:17px;padding:15px 18px;transition:transform .08s,filter .15s}
+.big:active{transform:scale(.98)} .big:disabled{filter:grayscale(1) opacity(.5)}
+.sec{flex:none;border:1px solid var(--bd);background:var(--s1);border-radius:14px;padding:0 16px;font-weight:550}
+.status{font-size:14px;color:var(--mu);margin:10px 2px 0;min-height:1.4em}
+.status.ok{color:var(--tx)} .status.bad{color:var(--bad)}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <button class="ghost" id="back" hidden></button>
+    <svg class="logo" id="logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h3.5c5 0 6 10 11 10H21M3 17h3.5c1.6 0 2.8-1 3.8-2.4M21 7h-3.5c-1.6 0-2.8 1-3.8 2.4M18 4l3 3-3 3M18 14l3 3-3 3"/></svg>
+    <h1 id="title">rbshuffle</h1>
+    <button class="ghost" id="refresh">Refresh</button>
+    <button class="ghost" id="quit">Quit</button>
+  </header>
+
+  <section id="vHome">
+    <p class="fine" id="homeNote"></p>
+    <div class="list" id="sources"></div>
+  </section>
+  <section id="vList" hidden>
+    <p class="fine" id="libNote"></p>
+    <div class="list" id="playlists"></div>
+  </section>
+  <section id="vDetail" hidden>
+    <p class="meta" id="meta"></p>
+    <ol class="tracks" id="tracks"></ol>
+  </section>
+
+  <footer class="dock">
+    <div class="rowb" id="bar" hidden>
+      <button class="sec" id="undo" hidden>Revert</button>
+      <button class="big" id="shuffle">Shuffle</button>
+    </div>
+    <p class="status" id="status" role="status"></p>
+  </footer>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const token = new URLSearchParams(location.search).get('t') || '';
+const PV = '<svg class="i-play" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"/></svg><svg class="i-pause" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" aria-hidden="true"><path d="M8.5 5.5v13M15.5 5.5v13"/></svg>';
+let view = 'home', src = null, list = null, busy = false;
+
+async function call(path, params, post) {
+  const q = new URLSearchParams(params || {}).toString();
+  const res = await fetch('/api/' + path + (q ? '?' + q : ''), { method: post ? 'POST' : 'GET', headers: { 'X-Token': token } });
+  const body = await res.json().catch(() => ({ error: 'the program didn\u2019t answer' }));
+  if (!res.ok) throw new Error(body.error || 'request failed');
+  return body;
+}
+function status(msg, kind) { const s = $('status'); s.textContent = msg || ''; s.className = 'status' + (kind ? ' ' + kind : ''); }
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function show(v) {
+  view = v;
+  $('vHome').hidden = v !== 'home'; $('vList').hidden = v !== 'list'; $('vDetail').hidden = v !== 'detail';
+  $('back').hidden = v === 'home'; $('back').textContent = v === 'detail' ? '\u2190 Playlists' : '\u2190 Libraries';
+  $('logo').style.display = v === 'home' ? '' : 'none';
+  $('title').textContent = v === 'detail' ? list.name : v === 'list' ? src.title : 'rbshuffle';
+  $('bar').hidden = v !== 'detail'; $('refresh').hidden = v === 'detail';
+  scrollTo(0, 0);
+}
+
+async function home() {
+  stopPreview(); show('home'); status('');
+  const box = $('sources'); box.textContent = ''; box.append(el('p', 'empty', 'Looking for rekordbox USB drives and your rekordbox library\u2026'));
+  try {
+    const st = await call('state');
+    box.textContent = '';
+    $('homeNote').textContent = 'Running on ' + st.os + '. Pick where to shuffle.';
+    if (!st.sources.length) box.append(el('p', 'empty', 'Nothing found. Plug in a rekordbox USB, or install rekordbox, then press Refresh.'));
+    for (const s of st.sources) {
+      const b = el('button', 'row'), nm = el('span', 'nm');
+      nm.append(el('b', '', s.title), el('span', '', s.kind === 'rekordbox' && st.rekordboxRunning ? 'rekordbox is open: quit it before shuffling here' : s.detail));
+      b.append(nm); b.onclick = () => openSource(s); box.append(b);
+    }
+  } catch (e) { box.textContent = ''; box.append(el('p', 'empty', 'Couldn\u2019t look (' + e.message + ').')); }
+}
+
+async function openSource(s) {
+  src = s; stopPreview(); show('list'); status('');
+  const box = $('playlists'); box.textContent = ''; $('libNote').textContent = '';
+  box.append(el('p', 'empty', 'Reading the library\u2026'));
+  try {
+    const lib = await call('library', { src: s.id });
+    box.textContent = ''; $('libNote').textContent = lib.note;
+    if (!lib.playlists.some(p => !p.folder)) box.append(el('p', 'empty', 'No playlists here.'));
+    for (const p of lib.playlists) {
+      const row = el(p.folder ? 'div' : 'button', p.folder ? 'folder' : 'row');
+      row.style.paddingLeft = 12 + p.depth * 16 + 'px';
+      if (p.folder) row.textContent = p.name;
+      else {
+        if (p.changed) { const d = el('span', 'dot'); d.title = 'Shuffled'; row.append(d); }
+        const nm = el('span', 'nm'); nm.append(el('b', '', p.name || 'Untitled'));
+        row.append(nm, el('span', 'ct', p.count + (p.count === 1 ? ' track' : ' tracks')));
+        row.onclick = () => openList(p);
+      }
+      box.append(row);
+    }
+  } catch (e) { box.textContent = ''; box.append(el('p', 'empty', e.message)); }
+}
+
+async function openList(p) {
+  list = p; show('detail'); status(''); $('tracks').textContent = ''; $('meta').textContent = 'Reading\u2026';
+  try { render(await call('tracks', { src: src.id, pid: p.id }), false); }
+  catch (e) { $('meta').textContent = ''; status(e.message, 'bad'); }
+}
+
+function render(data, flash) {
+  const ol = $('tracks'), MAX = 500; ol.textContent = '';
+  $('meta').textContent = data.tracks.length + (data.tracks.length === 1 ? ' track' : ' tracks') + (data.changed ? ' \u00b7 shuffled order' : ' \u00b7 original order');
+  data.tracks.slice(0, MAX).forEach((t, i) => {
+    const li = el('li'), w = el('div', 't');
+    w.append(el('b', '', t.title || 'Untitled')); if (t.artist) w.append(el('span', '', t.artist));
+    if (flash) li.style.animationDelay = Math.min(i, 14) * 18 + 'ms';
+    li.append(el('span', 'n', i + 1), w);
+    if (t.audio) { const b = el('button', 'pv'); b.dataset.id = t.id; b.innerHTML = PV; b.onclick = () => togglePreview(t.id); li.append(b); }
+    ol.append(li);
+  });
+  if (data.tracks.length > MAX) ol.append(el('li', '', '+ ' + (data.tracks.length - MAX) + ' more'));
+  ol.classList.toggle('flash', !!flash);
+  $('shuffle').disabled = data.tracks.length < 2;
+  $('shuffle').textContent = data.changed ? 'Shuffle again' : 'Shuffle';
+  $('undo').hidden = !data.changed;
+  paintPreview();
+}
+
+async function act(what, done) {
+  if (busy) return; busy = true;
+  $('shuffle').disabled = $('undo').disabled = true;
+  const began = Date.now(), timer = setInterval(() => status('Saving and checking\u2026 (' + Math.floor((Date.now() - began) / 1000) + 's)'), 1000);
+  status('Saving and checking\u2026');
+  try {
+    const data = await call(what, { src: src.id, pid: list.id }, true);
+    clearInterval(timer); render(data, true); status(done + (data.note || ''), 'ok');
+  } catch (e) { clearInterval(timer); status(e.message, 'bad'); $('shuffle').disabled = false; }
+  $('undo').disabled = false; busy = false;
+}
+$('shuffle').onclick = () => act('shuffle', 'Shuffled.');
+$('undo').onclick = () => act('revert', 'Back to the original order.');
+$('back').onclick = () => view === 'detail' ? openSource(src) : home();
+$('refresh').onclick = () => view === 'list' ? openSource(src) : home();
+$('quit').onclick = async () => { stopPreview(); try { await call('quit', null, true); } catch (e) {} document.body.innerHTML = '<p style="padding:40px;font:16px system-ui">rbshuffle has quit. You can close this tab.</p>'; };
+
+// ---- preview: one shared player, starts 60 seconds in, a new track stops the old one ----
+const audio = new Audio(); let pvId = null, pvLoading = false;
+function paintPreview() {
+  for (const b of document.querySelectorAll('.pv')) {
+    const mine = b.dataset.id === pvId;
+    b.classList.toggle('on', mine && !pvLoading && !audio.paused);
+    b.classList.toggle('load', mine && pvLoading);
+    b.setAttribute('aria-label', mine && !audio.paused ? 'Pause preview' : 'Play preview');
+  }
+}
+function stopPreview() { pvId = null; pvLoading = false; audio.pause(); audio.removeAttribute('src'); audio.load(); paintPreview(); }
+async function togglePreview(id) {
+  if (pvId === id) { if (pvLoading) return stopPreview(); if (audio.paused) audio.play().catch(() => {}); else audio.pause(); return; }
+  stopPreview(); pvId = id; pvLoading = true; paintPreview();
+  try {
+    audio.src = '/api/audio?' + new URLSearchParams({ src: src.id, id, t: token });
+    await new Promise((res, rej) => { audio.onloadedmetadata = res; audio.onerror = () => rej(new Error('this browser can\u2019t play that file type')); });
+    if (pvId !== id) return;
+    if (isFinite(audio.duration) && audio.duration > 65) audio.currentTime = 60;
+    pvLoading = false; await audio.play();
+  } catch (e) { if (pvId === id) { stopPreview(); status('Couldn\u2019t preview that track: ' + e.message + '.', 'bad'); } }
+  paintPreview();
+}
+audio.onplay = audio.onpause = paintPreview; audio.onended = stopPreview;
+
+// Lets the program know the page is still open; it quits by itself after the tab is closed.
+setInterval(() => call('ping', null, true).catch(() => {}), 20000); call('ping', null, true).catch(() => {});
+home();
+</script>
+</body>
+</html>
