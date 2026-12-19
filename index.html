@@ -90,6 +90,7 @@ button.row:hover,button.row:active{background:var(--s2)}
 
 <style>
 .meta{color:var(--mu);font-size:14px;margin:-8px 2px 12px}
+#pvEnable{display:block;margin:0 0 12px;background:var(--s1)}
 .tracks{list-style:none;margin:0 0 16px;background:var(--s1);border:1px solid var(--bd);border-radius:var(--r);padding:var(--pad)}
 .tracks li{display:flex;gap:12px;align-items:baseline;padding:9px 12px;border-radius:calc(var(--r) - var(--pad))}
 .tracks li+li{box-shadow:0 -1px 0 var(--bd)}
@@ -97,12 +98,20 @@ button.row:hover,button.row:active{background:var(--s2)}
 .tracks .t{min-width:0;flex:1}
 .tracks .t b{display:block;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tracks .t span{display:block;color:var(--mu);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pv{flex:none;align-self:center;position:relative;width:38px;height:38px;border-radius:50%;border:1px solid var(--bd);background:none;color:var(--tx);padding:0;transition:background .15s,color .15s}
+.pv svg{position:absolute;inset:0;margin:auto;width:16px;height:16px;transition:opacity .18s,filter .18s}
+.pv .i-pause,.pv.on .i-play{opacity:0;filter:blur(4px)}
+.pv.on .i-pause{opacity:1;filter:none}
+.pv.on{background:var(--ac);color:var(--ac-tx);border-color:transparent}
+.pv.load{animation:pulse 1s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
 .tracks.flash li{animation:in .28s both}
 @keyframes in{from{opacity:0;transform:translateY(6px)}}
 .more{color:var(--mu);font-size:13px;justify-content:center}
 </style>
 <section id="vDetail" hidden>
   <p class="meta" id="meta"></p>
+  <button class="ghost" id="pvEnable" hidden>&#9654;&ensp;Turn on previews: choose the Contents folder</button>
   <ol class="tracks" id="tracks"></ol>
 </section>
 
@@ -214,7 +223,8 @@ const RB = (() => {
       if (tables[T_TRACKS]) rows(dv, pageLen, tables[T_TRACKS], r => {
         try {
           const title = str(dv, r + dv.getUint16(r + 0x5e + 2 * 17, true));
-          tracks.set(dv.getUint32(r + 0x48, true), { title, artist: artists.get(dv.getUint32(r + 0x44, true)) || '' });
+          let path = ''; try { path = str(dv, r + dv.getUint16(r + 0x5e + 2 * 20, true)); } catch (e) {}
+          tracks.set(dv.getUint32(r + 0x48, true), { title, path, artist: artists.get(dv.getUint32(r + 0x44, true)) || '' });
         } catch (e) {}
       });
     } catch (e) {}
@@ -336,7 +346,7 @@ const dirty = new Set();     // playlists changed since the last save (download 
 
 window.claude?.use?.('downloads').then(d => { downloads = d; }).catch(() => {});
 
-const VERSION = 'v9';
+const VERSION = 'v10';
 $('modeNote').textContent = (canInPlace
   ? 'Changes are written straight to the USB each time you shuffle. Eject the drive safely when you\u2019re done.'
   : 'After shuffling you\u2019ll save a new copy of the file, then replace the old one on the USB with it.') + ' \u00b7 ' + VERSION;
@@ -360,7 +370,7 @@ const idb = (mode, fn) => within(new Promise((res, rej) => {
 }), 8000, 'Browser storage');
 // `saved` remembers the picked drive plus the exact file and folder found on it, so reopening
 // can go straight to the file without searching the drive again.
-let saved = null, pendingDir = null;
+let saved = null, pendingDir = null, pendingMusic = null;
 function offerLast(rec) {
   if (rec && rec.kind) rec = { source: rec };            // record format of earlier versions
   saved = rec || null;
@@ -378,20 +388,31 @@ if (canInPlace) idb('readonly', s => s.get('handle')).then(h => h && offerLast(h
 // ---- finding the library on the drive -------------------------------------------------
 // Android answers folder lookups on USB drives slowly (sometimes tens of seconds right after
 // plugging in), so every lookup is reported on screen, timed on its own, and never repeated.
-const LOOKUP_MS = 45000;
+const LOOKUP_MS = 45000, QUICK_MS = 5000;
+const listings = new WeakMap();        // folder handle -> Promise<Map of its entries>
+function listing(dir) {
+  if (!listings.has(dir)) listings.set(dir, (async () => {
+    const m = new Map();
+    for await (const [n, h] of dir.entries()) m.set((h.kind === 'directory' ? 'd:' : 'f:') + n.toLowerCase(), h);
+    return m;
+  })());
+  return listings.get(dir);
+}
+// Asking a folder for a child by name sometimes never answers on Android (seen with the top
+// level of a USB drive), so after a short wait the folder is listed instead and whichever
+// answers first wins. Listing also copes with drives that report different capitalisation.
 async function child(dir, name, isDir, say) {
   if (say) say(isDir ? 'Opening the ' + name + ' folder\u2026' : 'Finding ' + name + '\u2026');
   const what = 'Android (asked the USB for ' + (isDir ? 'the ' + name + ' folder' : name) + ')';
-  try { return await within(isDir ? dir.getDirectoryHandle(name) : dir.getFileHandle(name), LOOKUP_MS, what); }
-  catch (e) { if (e.stalled) throw e; if (e.name !== 'NotFoundError' && e.name !== 'TypeMismatchError') throw e; }
-  // Not found under that exact name: some drives report different capitalisation, so compare loosely.
-  if (say) say('Listing the folder to find ' + name + '\u2026');
-  const scan = (async () => {
-    for await (const [n, h] of dir.entries())
-      if (n.toLowerCase() === name.toLowerCase() && (h.kind === 'directory') === isDir) return h;
-    return null;
-  })();
-  return within(scan, LOOKUP_MS, 'Android (listing a folder on the USB)');
+  const direct = (isDir ? dir.getDirectoryHandle(name) : dir.getFileHandle(name)).then(h => ({ h }), () => null);
+  const quick = await Promise.race([direct, new Promise(r => setTimeout(() => r('slow'), QUICK_MS))]);
+  if (quick && quick !== 'slow') return quick.h;
+  if (say && quick === 'slow') say('Still waiting for ' + name + '; listing the folder as well\u2026');
+  const listed = listing(dir).then(m => ({ h: m.get((isDir ? 'd:' : 'f:') + name.toLowerCase()) || null }));
+  listed.catch(() => {});
+  const contenders = quick === 'slow' ? [direct.then(r => r || listed), listed] : [listed];
+  try { return (await within(Promise.race(contenders), LOOKUP_MS, what)).h; }
+  catch (e) { listings.delete(dir); throw e; }
 }
 // Finds export.pdb whether the picked folder is the drive, PIONEER, or PIONEER/rekordbox.
 async function findPdb(dir, say) {
@@ -401,7 +422,7 @@ async function findPdb(dir, say) {
     let d = dir;
     for (const part of path) d = d && await child(d, part, true, say);
     const f = d && await child(d, 'export.pdb', false, say);
-    if (f) return { file: f, dir: d };
+    if (f) return { file: f, dir: d, root: path.length === 2 ? dir : null };
   }
   return null;
 }
@@ -464,11 +485,11 @@ async function useSource(source, known) {
   if (known && known.file) {
     // Reopening: go straight to the file found last time instead of searching the drive again.
     step(3, 'Opening the library found last time\u2026');
-    try { file = await within(known.file.getFile(), 15000, 'USB'); found = { file: known.file, dir: known.dir || null }; } catch (e) {}
+    try { file = await within(known.file.getFile(), 15000, 'USB'); found = { file: known.file, dir: known.dir || null, root: known.isRoot ? source : null }; } catch (e) {}
   }
   if (!found) {
     step(3, 'Looking for the rekordbox library on the USB\u2026');
-    found = source.kind === 'directory' ? await findPdb(source, msg => step(3, msg)) : { file: source, dir: null };
+    found = source.kind === 'directory' ? await findPdb(source, msg => step(3, msg)) : { file: source, dir: null, root: null };
   }
   const fh = found && found.file;
   if (!fh) { const e = new Error('No rekordbox library found there. Choose the USB drive itself (the folder that contains PIONEER).'); e.notFound = true; throw e; }
@@ -476,9 +497,9 @@ async function useSource(source, known) {
   if (!file) file = await within(fh.getFile(), LOOKUP_MS, 'Android (opening export.pdb on the USB)');
   const mb = (file.size / 1048576).toFixed(1) + ' MB';
   const buf = await readAll(file, f => step(4, 'Reading export.pdb, ' + Math.round(f * 100) + '% of ' + mb + '\u2026', f));
-  handle = ok ? fh : null; pendingDir = ok ? found.dir : null;
+  handle = ok ? fh : null; pendingDir = ok ? found.dir : null; pendingMusic = found.root ? { handle: found.root, isRoot: true } : known && known.music ? { handle: known.music, isRoot: false } : null;
   if (ok) {
-    const rec = { source, file: fh, dir: found.dir };
+    const rec = { source, file: fh, dir: found.dir, isRoot: !!found.root, music: known && known.music || null };
     idb('readwrite', s => s.put(rec, 'handle')).catch(() => {}); offerLast(rec);
     // Chrome saves through a temporary file; clear one left behind by an interrupted save.
     if (found.dir) within(found.dir.removeEntry('export.pdb.crswap'), 8000, 'USB').catch(() => {});
@@ -504,7 +525,7 @@ $('pickDir').onclick = () => opening(async () => {
   } catch (e) {
     if (e.name === 'AbortError') return;
     if (pickerStuck(e)) return openErr(STUCK, true);
-    openErr(e.notFound ? e.message : e.stalled ? 'Stalled: ' + e.message + '. Close any other tabs of this page, unplug the USB, plug it back in, wait 10 seconds and try again.' : 'Couldn\u2019t open that folder (' + (e.message || e.name) + ').');
+    openErr(e.notFound ? e.message : e.stalled ? 'Stalled: ' + e.message + '. Tap Choose USB drive again, open the drive and choose the PIONEER folder inside it instead.' : 'Couldn\u2019t open that folder (' + (e.message || e.name) + ').');
   }
 });
 $('pick').onclick = () => {
@@ -524,11 +545,11 @@ $('pick').onclick = () => {
 $('file').onchange = e => {
   const f = e.target.files[0]; e.target.value = '';
   if (f) opening(async () => {
-    handle = null; pendingDir = null; step(4, 'Reading export.pdb\u2026');
+    handle = null; pendingDir = null; pendingMusic = null; step(4, 'Reading export.pdb\u2026');
     try { load(await readAll(f, x => step(4, 'Reading export.pdb, ' + Math.round(x * 100) + '%\u2026', x)), f.name); } catch (err) { openErr(err.message || 'Could not read that file.'); }
   });
 };
-$('reopen').onclick = () => { show('open'); };
+$('reopen').onclick = () => { stopPreview(); show('open'); };
 
 // Shows the playlists straight away; the backup lookup runs in the background (baselineJob).
 let baselineJob = null, loadId = 0;
@@ -538,6 +559,7 @@ function load(buf, name) {
   } catch (e) { db = null; show('open'); openErr(e.message || 'Could not read that file.'); return; }
   fileName = /\.pdb$/i.test(name || '') ? name : 'export.pdb';
   backupDir = handle ? pendingDir : null; baseline = null;
+  stopPreview(); music = pendingMusic; dirCache.clear();
   dirty.clear(); current = null; saveFailed = false; backupJob = null; backupFailed = false;
   const id = ++loadId;
   baselineJob = findBaseline(id).catch(() => {}).then(() => {
@@ -592,14 +614,110 @@ function renderTracks(flash) {
     w.append(b);
     if (t && t.artist) { const a = document.createElement('span'); a.textContent = t.artist; w.append(a); }
     if (flash) li.style.animationDelay = Math.min(i, 14) * 18 + 'ms';
-    li.append(n, w); ol.append(li);
+    li.append(n, w);
+    if (music && t && t.path) {
+      const b = document.createElement('button'); b.className = 'pv'; b.dataset.id = id;
+      b.innerHTML = PV_ICONS; b.onclick = () => togglePreview(id);
+      li.append(b);
+    }
+    ol.append(li);
   });
   if (ids.length > MAX) { const li = document.createElement('li'); li.className = 'more'; li.textContent = '+ ' + (ids.length - MAX) + ' more'; ol.append(li); }
   ol.classList.toggle('flash', !!flash);
+  $('pvEnable').hidden = !(canDir && !music && ids.some(id => (db.tracks.get(id) || {}).path));
+  paintPreview();
   $('shuffle').disabled = ids.length < 2;
   $('shuffle').textContent = changed(current.id) ? 'Shuffle again' : 'Shuffle';
   $('undo').hidden = !changed(current.id);
 }
+
+// ---- track preview ------------------------------------------------------------------
+// One shared player: starting a track stops whichever one was playing. Playback starts
+// 60 seconds in (from the start for short files). Needs the whole drive to have been chosen,
+// because the music files live outside the PIONEER folder.
+const PREVIEW_AT = 60;
+const PV_ICONS = '<svg class="i-play" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"/></svg>'
+  + '<svg class="i-pause" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" aria-hidden="true"><path d="M8.5 5.5v13M15.5 5.5v13"/></svg>';
+let music = null;                     // { handle, isRoot }: where track paths are resolved from
+const dirCache = new Map();           // folder path -> handle, so albums are only looked up once
+const audio = new Audio(); audio.preload = 'auto';
+const pv = { id: null, loading: false, url: null, token: 0 };
+
+async function trackFile(path) {
+  let parts = path.split('/').filter(Boolean);
+  if (!music.isRoot) {                                   // a music folder was chosen: skip the path up to and including it
+    const at = parts.findIndex(x => x.toLowerCase() === (music.handle.name || '').toLowerCase());
+    if (at >= 0) parts = parts.slice(at + 1);
+    else throw new Error('it isn\u2019t inside the \u201c' + music.handle.name + '\u201d folder you chose');
+  }
+  const name = parts.pop();
+  let dir = music.handle, key = '';
+  for (const part of parts) {
+    key += '/' + part;
+    if (!dirCache.has(key)) dirCache.set(key, child(dir, part, true));
+    try { dir = await dirCache.get(key); } catch (e) { dirCache.delete(key); throw e; }
+    if (!dir) { dirCache.delete(key); throw new Error('the folder ' + part + ' isn\u2019t on the USB'); }
+  }
+  const fh = await child(dir, name, false);
+  if (!fh) throw new Error('the file isn\u2019t on the USB');
+  return within(fh.getFile(), LOOKUP_MS, 'Android (opening the track)');
+}
+function paintPreview() {
+  for (const b of document.querySelectorAll('#tracks .pv')) {
+    const mine = +b.dataset.id === pv.id;
+    b.classList.toggle('on', mine && !pv.loading && !audio.paused);
+    b.classList.toggle('load', mine && pv.loading);
+    b.setAttribute('aria-label', mine && !audio.paused ? 'Pause preview' : 'Play preview');
+  }
+}
+function stopPreview() {
+  pv.token++; pv.id = null; pv.loading = false;
+  audio.pause(); audio.removeAttribute('src'); audio.load();
+  if (pv.url) { URL.revokeObjectURL(pv.url); pv.url = null; }
+  paintPreview();
+}
+async function togglePreview(id) {
+  if (pv.id === id) {                                   // same track: pause / resume (or cancel loading)
+    if (pv.loading) return stopPreview();
+    if (audio.paused) audio.play().catch(() => {}); else audio.pause();
+    return;
+  }
+  stopPreview();                                        // a different track: the current one stops first
+  const token = pv.token; pv.id = id; pv.loading = true; paintPreview();
+  try {
+    // A music folder remembered from an earlier visit needs its permission renewed (allowed here: this is a tap).
+    if ((await music.handle.queryPermission({ mode: 'read' })) !== 'granted' && (await music.handle.requestPermission({ mode: 'read' })) !== 'granted') throw new Error('no permission to read the music folder');
+    if (token !== pv.token) return;
+    const file = await trackFile(db.tracks.get(id).path);
+    if (token !== pv.token) return;
+    pv.url = URL.createObjectURL(file); audio.src = pv.url;
+    await new Promise((res, rej) => { audio.onloadedmetadata = res; audio.onerror = () => rej(new Error('this browser can\u2019t play that file type')); });
+    if (token !== pv.token) return;
+    if (isFinite(audio.duration) && audio.duration > PREVIEW_AT + 5) audio.currentTime = PREVIEW_AT;
+    pv.loading = false;
+    await audio.play();
+  } catch (e) {
+    if (token !== pv.token) return;
+    stopPreview();
+    if (!writing) status('Couldn\u2019t preview that track: ' + (e.message || e.name) + '.', 'bad');
+  }
+  paintPreview();
+}
+let pickingMusic = false;
+$('pvEnable').onclick = async () => {
+  if (pickingMusic) return; pickingMusic = true;
+  try {
+    const h = await showDirectoryPicker({ mode: 'read', id: 'rekordbox-music' });
+    music = { handle: h, isRoot: false }; dirCache.clear();
+    if (saved) { saved.music = h; idb('readwrite', s => s.put(saved, 'handle')).catch(() => {}); }
+    renderTracks(false); status('Previews are on. Tap \u25b6 next to a track.', 'ok');
+  } catch (e) {
+    if (e.name !== 'AbortError') status(pickerStuck(e) ? STUCK : 'Couldn\u2019t open that folder (' + (e.message || e.name) + ').', 'bad');
+  }
+  pickingMusic = false;
+};
+audio.onplay = audio.onpause = paintPreview;
+audio.onended = stopPreview;
 
 // ---- saving to the USB --------------------------------------------------------------
 // Writing the file to a USB stick can take seconds, so it runs in the background: buttons
@@ -665,7 +783,7 @@ async function apply(change, doneMsg) {
 
 $('shuffle').onclick = () => apply(() => { RB.shuffle(db, current.id); }, 'Shuffled \u2014 new order shown above.');
 $('undo').onclick = () => apply(() => { RB.setOrder(db, current.id, RB.order(baseline, current.id)); }, 'Reverted to the original order.');
-$('back').onclick = () => { renderList(); show('list'); };
+$('back').onclick = () => { stopPreview(); renderList(); show('list'); };
 
 $('save').onclick = async () => {
   if (handle) return flush();
