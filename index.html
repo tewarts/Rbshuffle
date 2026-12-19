@@ -84,9 +84,11 @@ button.row:hover,button.row:active{background:var(--s2)}
 .folder{color:var(--mu);font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;padding:14px 12px 4px}
 .empty{color:var(--mu);padding:18px 12px;margin:0}
 .fine.libs{margin:-6px 4px 12px}
+#restore{display:block;margin:0 0 12px;background:var(--s1);border-color:var(--ac)}
 </style>
 <section id="vList" hidden>
   <p class="fine libs" id="libNote"></p>
+  <button class="ghost" id="restore" hidden></button>
   <div class="list" id="playlists"></div>
 </section>
 
@@ -509,7 +511,7 @@ const dirty = new Set();     // playlists changed since the last save (download 
 
 window.claude?.use?.('downloads').then(d => { downloads = d; }).catch(() => {});
 
-const VERSION = 'v13';
+const VERSION = 'v14';
 $('modeNote').textContent = (canInPlace
   ? 'Changes are written straight to the USB each time you shuffle. Eject the drive safely when you\u2019re done.'
   : 'After shuffling you\u2019ll save a new copy of the file, then replace the old one on the USB with it.') + ' \u00b7 ' + VERSION;
@@ -730,14 +732,14 @@ function load(buf, name) {
   stopPreview(); music = pendingMusic; dirCache.clear();
   dirty.clear(); current = null; saveFailed = false; backupJob = null; backupFailed = false;
   const id = ++loadId;
-  lib = null; ol = null; olNote = '';
+  lib = null; ol = null; olNote = ''; olBroken = null; $('restore').hidden = true;
   const refresh = () => { if (!$('vList').hidden) renderList(); else if (!$('vDetail').hidden && current) renderTracks(false); };
   olJob = loadOL(id).catch(() => {}).then(() => {
     if (id !== loadId) return;
     olJob = null;
     try { lib = ol ? olView() : pdbView(); }
     catch (e) { ol = null; lib = pdbView(); olNote = 'OneLibrary couldn\u2019t be read (' + (e.message || e.name) + '), so it is left untouched. Only the older Device Library is shuffled.'; }
-    $('libNote').textContent = olNote; refresh();
+    $('libNote').textContent = olNote; refresh(); offerRestore().catch(() => {});
     baselineJob = findBaseline(id).catch(() => {}).then(() => { if (id === loadId) { baselineJob = null; refresh(); } });
   });
   $('libNote').textContent = '';
@@ -899,13 +901,14 @@ audio.onended = stopPreview;
 // stay live, taps change the order on screen at once, and only the newest order is written
 // (taps made during a write are folded into one follow-up write).
 let writing = false, queued = false, saveFailed = false, lastMsg = '', backupJob = null, backupFailed = false;
-const SLOW_MS = 60000;
 
 async function put(h, data) {
-  let timer;
-  const slow = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('the USB stopped responding')), SLOW_MS); });
-  try { await Promise.race([(async () => { const w = await h.createWritable(); await w.write(data); await w.close(); })(), slow]); }
-  finally { clearTimeout(timer); }
+  const w = await h.createWritable(); await w.write(data); await w.close();
+  // Read it back from the USB: only a byte-for-byte match counts as saved.
+  const f = await h.getFile();
+  if (f.size !== data.byteLength) throw new Error('the USB has ' + f.size.toLocaleString() + ' bytes where ' + data.byteLength.toLocaleString() + ' were written');
+  const back = new Uint8Array(await f.arrayBuffer());
+  for (let k = 0; k < back.length; k++) if (back[k] !== data[k]) throw new Error('the copy on the USB doesn\u2019t match what was written');
 }
 // ---- OneLibrary (exportLibrary.db), the second copy of the playlists on the USB ---------
 // Newer players read this copy, and rekordbox syncs the two, so every shuffle is applied to
@@ -928,16 +931,55 @@ async function loadOL(id) {
     // A leftover write-ahead log means rekordbox didn't finish writing this library: don't touch it.
     const log = await child(dir, 'exportLibrary.db-wal', false);
     if (log && (await within(log.getFile(), LOOKUP_MS, 'Android (checking OneLibrary)')).size > 0) throw new Error('rekordbox didn\u2019t close it cleanly; open the USB in rekordbox and eject it properly');
-    const file = await within(fh.getFile(), LOOKUP_MS, 'Android (opening exportLibrary.db)');
-    const raw = await readAll(file, () => {});
+    const whole = b => b.byteLength >= 4096 && b.byteLength % 4096 === 0;
+    let raw = await readAll(await within(fh.getFile(), LOOKUP_MS, 'Android (opening exportLibrary.db)'), () => {});
+    if (!whole(raw)) {                                   // maybe a short read: ask again, a different way, before believing it
+      await new Promise(r => setTimeout(r, 1500));
+      raw = await within((await within(fh.getFile(), LOOKUP_MS, 'Android (opening exportLibrary.db)')).arrayBuffer(), 120000, 'The USB (reading exportLibrary.db)');
+    }
+    olBroken = { handle: fh, bytes: raw };
+    if (!whole(raw)) throw new Error('the file on the USB is ' + raw.byteLength.toLocaleString() + ' bytes and looks cut short');
     const h = await OL.open(raw, await loadSql());
     if (id !== loadId) return;
+    olBroken = null;
     ol = { h, handle: fh, raw, dirty: false };
     olNote = 'Showing OneLibrary. Shuffles are also copied to the older Device Library where it has the same playlist.';
   } catch (e) {
     if (id === loadId) olNote = 'OneLibrary couldn\u2019t be read (' + (e.message || e.name) + '), so it is left untouched. Only the older Device Library is shuffled.';
   }
 }
+
+// ---- restoring OneLibrary from the backup on this device -----------------------------
+// Offered only when the OneLibrary file on the USB can't be read. The backup is matched to
+// the drive by the file's first 16 bytes (unique per library); if even those are gone, the
+// newest backup is offered with its date.
+let olBroken = null, restoreFrom = null, restoreArmed = false;
+async function offerRestore() {
+  restoreFrom = null; restoreArmed = false; $('restore').hidden = true;
+  if (!olBroken || !handle) return;
+  const have = (await getBackups()).filter(b => b.ol && b.ol.byteLength >= 4096);
+  const head = new Uint8Array(olBroken.bytes.slice(0, 16));
+  restoreFrom = head.length === 16 ? have.find(b => new Uint8Array(b.ol, 0, 16).every((v, i) => v === head[i])) || null : have[0] || null;
+  if (!restoreFrom) return;
+  $('restore').textContent = 'Restore backup from ' + new Date(restoreFrom.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+  $('restore').hidden = false;
+}
+$('restore').onclick = async () => {
+  if (!restoreFrom || writing) return;
+  if (!restoreArmed) { restoreArmed = true; $('restore').textContent = 'Tap again to put that backup back on the USB'; return; }
+  const b = restoreFrom; $('restore').hidden = true; writing = true;
+  const began = Date.now(), timer = setInterval(() => status('Restoring OneLibrary to the USB and checking it\u2026 keep it plugged in. (' + Math.floor((Date.now() - began) / 1000) + 's)'), 1000);
+  status('Restoring OneLibrary to the USB\u2026 keep it plugged in.');
+  try {
+    await putFile(() => olBroken.handle, h => { olBroken.handle = h; }, 'exportLibrary.db', new Uint8Array(b.ol));
+    clearInterval(timer); writing = false;
+    status('Backup restored. Reading the USB again\u2026', 'ok');
+    const buf = db.dv.buffer.slice(0); load(buf, fileName);          // same export.pdb, OneLibrary is read fresh
+  } catch (e) {
+    clearInterval(timer); writing = false; $('restore').hidden = false; restoreArmed = false;
+    status('Restore failed (' + (e.message || e.name) + '). The backup is still on this device; try again.', 'bad');
+  }
+};
 const normPath = x => (x || '').replace(/\\/g, '/').replace(/^\/+/, '').normalize('NFC').toLowerCase();
 function chain(list, node) {          // "Folder/Sub/Playlist" from parent links
   const byId = new Map(list.map(x => [x.id, x])), names = [];
@@ -992,6 +1034,7 @@ async function putFile(getHandle, setHandle, name, data) {
   try { await put(getHandle(), data); }
   catch (e) {
     // The browser may replace the file when it saves, which can leave our reference stale: look it up again.
+    // (Only after the first attempt has completely finished, never alongside it.)
     const h = backupDir && await child(backupDir, name, false);
     if (!h) throw e;
     setHandle(h); await put(h, data);
@@ -1019,11 +1062,13 @@ async function flush() {
   writing = true; saveFailed = false; saveState();
   try {
     if (backupJob) await backupJob;
-    do { queued = false; status(lastMsg + ' Saving to the USB\u2026 keep it plugged in.'); await writeOnce(); } while (queued);
+    const began = Date.now(), tick = () => { const t = Math.floor((Date.now() - began) / 1000); status(lastMsg + ' Saving to the USB and checking it\u2026 keep it plugged in.' + (t >= 3 ? ' (' + t + 's)' : '')); };
+    const timer = setInterval(tick, 1000);
+    try { do { queued = false; tick(); await writeOnce(); } while (queued); } finally { clearInterval(timer); }
     status(lastMsg + ' Saved to the USB.' + (backupFailed ? ' Couldn\u2019t store a backup; Revert works until you close this page.' : ''), 'ok');
   } catch (e) {
     saveFailed = true;
-    status('Not saved to the USB yet (' + (e.message || e.name) + '). The USB still has the previous order.', 'bad');
+    status('Saving to the USB failed (' + (e.message || e.name) + '). Tap Retry. If the playlists are gone next time you open this USB, use Restore backup.', 'bad');
   }
   writing = false; saveState();
 }
