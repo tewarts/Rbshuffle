@@ -336,7 +336,7 @@ const dirty = new Set();     // playlists changed since the last save (download 
 
 window.claude?.use?.('downloads').then(d => { downloads = d; }).catch(() => {});
 
-const VERSION = 'v8';
+const VERSION = 'v9';
 $('modeNote').textContent = (canInPlace
   ? 'Changes are written straight to the USB each time you shuffle. Eject the drive safely when you\u2019re done.'
   : 'After shuffling you\u2019ll save a new copy of the file, then replace the old one on the USB with it.') + ' \u00b7 ' + VERSION;
@@ -358,9 +358,14 @@ const idb = (mode, fn) => within(new Promise((res, rej) => {
   o.onerror = () => rej(o.error); o.onblocked = () => rej(new Error('storage blocked'));
   o.onsuccess = () => { try { const tx = o.result.transaction('kv', mode), r = fn(tx.objectStore('kv')); tx.oncomplete = () => res(r.result); tx.onerror = tx.onabort = () => rej(tx.error || new Error('storage aborted')); } catch (e) { rej(e); } };
 }), 8000, 'Browser storage');
+// `saved` remembers the picked drive plus the exact file and folder found on it, so reopening
+// can go straight to the file without searching the drive again.
 let saved = null, pendingDir = null;
-function offerLast(h) {
-  saved = h; $('last').hidden = !h;
+function offerLast(rec) {
+  if (rec && rec.kind) rec = { source: rec };            // record format of earlier versions
+  saved = rec || null;
+  const h = saved && saved.source;
+  $('last').hidden = !h;
   $('last').textContent = h ? 'Reopen ' + (h.kind === 'directory' ? 'USB \u201c' + h.name + '\u201d' : h.name) : '';
   $('pickDir').hidden = !canDir;
   $('pickDir').classList.toggle('alt', !!h);
@@ -370,21 +375,32 @@ function offerLast(h) {
 offerLast(null);
 if (canInPlace) idb('readonly', s => s.get('handle')).then(h => h && offerLast(h)).catch(() => {});
 
-// Case-insensitive child lookup (FAT/exFAT drives don't care about case, some file providers do).
-async function child(dir, name, isDir) {
-  try { return await (isDir ? dir.getDirectoryHandle(name) : dir.getFileHandle(name)); } catch (e) {}
-  try {
+// ---- finding the library on the drive -------------------------------------------------
+// Android answers folder lookups on USB drives slowly (sometimes tens of seconds right after
+// plugging in), so every lookup is reported on screen, timed on its own, and never repeated.
+const LOOKUP_MS = 45000;
+async function child(dir, name, isDir, say) {
+  if (say) say(isDir ? 'Opening the ' + name + ' folder\u2026' : 'Finding ' + name + '\u2026');
+  const what = 'Android (asked the USB for ' + (isDir ? 'the ' + name + ' folder' : name) + ')';
+  try { return await within(isDir ? dir.getDirectoryHandle(name) : dir.getFileHandle(name), LOOKUP_MS, what); }
+  catch (e) { if (e.stalled) throw e; if (e.name !== 'NotFoundError' && e.name !== 'TypeMismatchError') throw e; }
+  // Not found under that exact name: some drives report different capitalisation, so compare loosely.
+  if (say) say('Listing the folder to find ' + name + '\u2026');
+  const scan = (async () => {
     for await (const [n, h] of dir.entries())
       if (n.toLowerCase() === name.toLowerCase() && (h.kind === 'directory') === isDir) return h;
-  } catch (e) {}
-  return null;
+    return null;
+  })();
+  return within(scan, LOOKUP_MS, 'Android (listing a folder on the USB)');
 }
 // Finds export.pdb whether the picked folder is the drive, PIONEER, or PIONEER/rekordbox.
-async function findPdb(dir) {
-  for (const path of [['PIONEER', 'rekordbox'], ['rekordbox'], []]) {
+async function findPdb(dir, say) {
+  const name = (dir.name || '').toLowerCase();
+  const paths = name === 'rekordbox' ? [[]] : name === 'pioneer' ? [['rekordbox'], []] : [['PIONEER', 'rekordbox'], ['rekordbox'], []];
+  for (const path of paths) {
     let d = dir;
-    for (const part of path) d = d && await child(d, part, true);
-    const f = d && await child(d, 'export.pdb', false);
+    for (const part of path) d = d && await child(d, part, true, say);
+    const f = d && await child(d, 'export.pdb', false, say);
     if (f) return { file: f, dir: d };
   }
   return null;
@@ -430,7 +446,7 @@ function openErr(msg, offerReload) { $('openErr').textContent = msg; $('openErr'
 $('reload').onclick = () => location.reload();
 
 // source = what the user picked (drive folder or the file itself); it is what gets remembered.
-async function useSource(source) {
+async function useSource(source, known) {
   let ok = true;
   $('reload').hidden = true;
   step(2, 'Checking permission to edit the USB\u2026');
@@ -444,16 +460,29 @@ async function useSource(source) {
     }
     ok = state === 'granted';
   } catch (e) { if (e.stalled) throw e; }
-  step(3, 'Looking for the rekordbox library on the USB\u2026');
-  const found = source.kind === 'directory' ? await within(findPdb(source), 20000, 'The USB (looking for PIONEER \u203a rekordbox \u203a export.pdb)') : { file: source, dir: null };
+  let found = null, file = null;
+  if (known && known.file) {
+    // Reopening: go straight to the file found last time instead of searching the drive again.
+    step(3, 'Opening the library found last time\u2026');
+    try { file = await within(known.file.getFile(), 15000, 'USB'); found = { file: known.file, dir: known.dir || null }; } catch (e) {}
+  }
+  if (!found) {
+    step(3, 'Looking for the rekordbox library on the USB\u2026');
+    found = source.kind === 'directory' ? await findPdb(source, msg => step(3, msg)) : { file: source, dir: null };
+  }
   const fh = found && found.file;
   if (!fh) { const e = new Error('No rekordbox library found there. Choose the USB drive itself (the folder that contains PIONEER).'); e.notFound = true; throw e; }
   step(4, 'Opening export.pdb\u2026');
-  const file = await within(fh.getFile(), 20000, 'The USB (opening export.pdb)');
+  if (!file) file = await within(fh.getFile(), LOOKUP_MS, 'Android (opening export.pdb on the USB)');
   const mb = (file.size / 1048576).toFixed(1) + ' MB';
   const buf = await readAll(file, f => step(4, 'Reading export.pdb, ' + Math.round(f * 100) + '% of ' + mb + '\u2026', f));
   handle = ok ? fh : null; pendingDir = ok ? found.dir : null;
-  if (ok) { idb('readwrite', s => s.put(source, 'handle')).catch(() => {}); offerLast(source); }
+  if (ok) {
+    const rec = { source, file: fh, dir: found.dir };
+    idb('readwrite', s => s.put(rec, 'handle')).catch(() => {}); offerLast(rec);
+    // Chrome saves through a temporary file; clear one left behind by an interrupted save.
+    if (found.dir) within(found.dir.removeEntry('export.pdb.crswap'), 8000, 'USB').catch(() => {});
+  }
   load(buf, file.name);
   if (!ok && db) status('No permission to write to this file, so you\u2019ll save a copy instead.', 'bad');
 }
@@ -461,11 +490,11 @@ const pickerStuck = e => /already active/i.test((e && e.message) || '');
 const STUCK = 'Chrome still has an earlier file picker open in the background. Reload the page, then try again.';
 
 $('last').onclick = () => opening(async () => {
-  try { await useSource(saved); }
+  try { await useSource(saved.source, saved); }
   catch (e) {
     if (e.notFound) return openErr(e.message);
     offerLast(null); idb('readwrite', s => s.delete('handle')).catch(() => {});
-    openErr(e.stalled ? 'Stalled: ' + e.message + '. Tap Choose USB drive and pick it again, or use \u201cPick export.pdb myself\u201d.' : 'Couldn\u2019t reopen it (' + (e.message || e.name) + '). Is the USB plugged in? Tap Choose USB drive.');
+    openErr(e.stalled ? 'Stalled: ' + e.message + '. Close any other tabs of this page, unplug the USB, plug it back in, wait 10 seconds and try again.' : 'Couldn\u2019t reopen it (' + (e.message || e.name) + '). Is the USB plugged in? Tap Choose USB drive.');
   }
 });
 $('pickDir').onclick = () => opening(async () => {
@@ -475,7 +504,7 @@ $('pickDir').onclick = () => opening(async () => {
   } catch (e) {
     if (e.name === 'AbortError') return;
     if (pickerStuck(e)) return openErr(STUCK, true);
-    openErr(e.notFound ? e.message : e.stalled ? 'Stalled: ' + e.message + '. Try \u201cPick export.pdb myself\u201d, or unplug and replug the USB.' : 'Couldn\u2019t open that folder (' + (e.message || e.name) + '). Try \u201cPick export.pdb myself\u201d.');
+    openErr(e.notFound ? e.message : e.stalled ? 'Stalled: ' + e.message + '. Close any other tabs of this page, unplug the USB, plug it back in, wait 10 seconds and try again.' : 'Couldn\u2019t open that folder (' + (e.message || e.name) + ').');
   }
 });
 $('pick').onclick = () => {
