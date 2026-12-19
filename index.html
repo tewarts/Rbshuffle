@@ -110,7 +110,7 @@ button.row:hover,button.row:active{background:var(--s2)}
 </style>
 <footer class="dock" id="dock" hidden>
   <div class="rowb" id="shuffleBar" hidden>
-    <button class="sec" id="undo" hidden>Undo</button>
+    <button class="sec" id="undo" hidden>Revert</button>
     <button class="big" id="shuffle">Shuffle</button>
   </div>
   <div class="rowb" id="saveBar" hidden>
@@ -287,6 +287,8 @@ const framed = (() => { try { return self !== top; } catch (e) { return true; } 
 const canInPlace = 'showOpenFilePicker' in window && !framed;
 const canDir = canInPlace && 'showDirectoryPicker' in window;
 let db = null, handle = null, fileName = 'export.pdb', current = null, downloads = null;
+let orig = null, backedUp = false, backupDir = null;   // untouched copy of the file as it was opened
+const BACKUP = 'export-backup-before-shuffle.pdb';
 const undo = new Map();      // playlist id -> order before the last shuffle
 const dirty = new Set();     // playlists changed since the last save (download mode)
 
@@ -307,7 +309,7 @@ const idb = (mode, fn) => new Promise((res, rej) => {
   o.onerror = () => rej(o.error);
   o.onsuccess = () => { try { const tx = o.result.transaction('kv', mode), r = fn(tx.objectStore('kv')); tx.oncomplete = () => res(r.result); tx.onerror = () => rej(tx.error); } catch (e) { rej(e); } };
 });
-let saved = null;
+let saved = null, pendingDir = null;
 function offerLast(h) {
   saved = h; $('last').hidden = !h;
   $('last').textContent = h ? 'Reopen ' + (h.kind === 'directory' ? 'USB \u201c' + h.name + '\u201d' : h.name) : '';
@@ -334,7 +336,7 @@ async function findPdb(dir) {
     let d = dir;
     for (const part of path) d = d && await child(d, part, true);
     const f = d && await child(d, 'export.pdb', false);
-    if (f) return f;
+    if (f) return { file: f, dir: d };
   }
   return null;
 }
@@ -343,10 +345,11 @@ async function findPdb(dir) {
 async function useSource(source) {
   let ok = true;
   try { ok = (await source.requestPermission({ mode: 'readwrite' })) === 'granted'; } catch (e) {}
-  const fh = source.kind === 'directory' ? await findPdb(source) : source;
+  const found = source.kind === 'directory' ? await findPdb(source) : { file: source, dir: null };
+  const fh = found && found.file;
   if (!fh) { const e = new Error('No rekordbox library found there. Choose the USB drive itself (the folder that contains PIONEER).'); e.notFound = true; throw e; }
   const file = await fh.getFile();
-  handle = ok ? fh : null;
+  handle = ok ? fh : null; pendingDir = ok ? found.dir : null;
   if (ok) { idb('readwrite', s => s.put(source, 'handle')).catch(() => {}); offerLast(source); }
   await load(file);
   if (!ok && db) status('No permission to write to this file, so you\u2019ll save a copy instead.', 'bad');
@@ -374,13 +377,15 @@ $('pick').onclick = async () => {
     await useSource(h);
   } catch (e) { if (e.name !== 'AbortError') { handle = null; $('file').click(); } }
 };
-$('file').onchange = e => { handle = null; if (e.target.files[0]) load(e.target.files[0]); e.target.value = ''; };
+$('file').onchange = e => { handle = null; pendingDir = null; if (e.target.files[0]) load(e.target.files[0]); e.target.value = ''; };
 $('reopen').onclick = () => { show('open'); };
 
 async function load(file) {
   try {
     fileName = /\.pdb$/i.test(file.name) ? file.name : 'export.pdb';
-    db = RB.parse(await file.arrayBuffer());
+    const buf = await file.arrayBuffer();
+    db = RB.parse(buf);
+    orig = buf.slice(0); backedUp = false; backupDir = handle ? pendingDir : null;
     undo.clear(); dirty.clear(); current = null;
     renderList(); show('list');
   } catch (e) {
@@ -423,7 +428,7 @@ function renderList() {
 
 function renderTracks(flash) {
   const ids = RB.order(db, current.id), ol = $('tracks'), MAX = 400;
-  $('meta').textContent = ids.length + (ids.length === 1 ? ' track' : ' tracks') + ' \u00b7 current order on the USB';
+  $('meta').textContent = ids.length + (ids.length === 1 ? ' track' : ' tracks') + (undo.has(current.id) ? ' \u00b7 new shuffled order' : ' \u00b7 original order');
   ol.textContent = '';
   ids.slice(0, MAX).forEach((id, i) => {
     const t = db.tracks.get(id), li = document.createElement('li');
@@ -447,13 +452,34 @@ async function writeInPlace() {
   await w.write(new Uint8Array(db.dv.buffer)); await w.close();
 }
 
+// Runs once per opened file, before the first change: saves the untouched file next to the
+// original on the USB, or in this browser's storage when the folder isn't writable.
+async function ensureBackup() {
+  if (backedUp) return '';
+  backedUp = true;
+  try {
+    if (!backupDir) throw 0;
+    const w = await (await backupDir.getFileHandle(BACKUP, { create: true })).createWritable();
+    await w.write(orig.slice(0)); await w.close();
+    return ' Backup of the original saved on the USB as ' + BACKUP + '.';
+  } catch (e) {}
+  try {
+    await idb('readwrite', s => s.put({ name: fileName, at: Date.now(), bytes: orig.slice(0) }, 'backup'));
+    return ' Backup of the original kept in this browser.';
+  } catch (e) {}
+  return ' Couldn\u2019t save a backup file; Revert still works until you close this page.';
+}
+
 async function apply(change, doneMsg) {
   const pid = current.id, before = RB.order(db, pid);
+  $('shuffle').disabled = $('undo').disabled = true;
+  const note = await ensureBackup();
+  $('undo').disabled = false;
   change();
   renderTracks(true);
-  if (!handle) { dirty.add(pid); $('saveBar').hidden = false; status(doneMsg + ' Tap Save file when you\u2019re done.', 'ok'); return; }
+  if (!handle) { dirty.add(pid); $('saveBar').hidden = false; $('shuffle').disabled = false; status(doneMsg + ' Tap Save file when you\u2019re done.' + note, 'ok'); return; }
   $('shuffle').disabled = true; status('Writing to USB\u2026');
-  try { await writeInPlace(); status(doneMsg + ' Saved to the USB.', 'ok'); }
+  try { await writeInPlace(); status(doneMsg + ' Saved to the USB.' + note, 'ok'); }
   catch (e) {
     RB.setOrder(db, pid, before); undo.delete(pid); renderTracks(false);
     status('Couldn\u2019t write to the USB (' + (e.message || e.name) + '). Nothing was changed. Go back, tap Change file and pick it again.', 'bad');
@@ -461,8 +487,8 @@ async function apply(change, doneMsg) {
   $('shuffle').disabled = RB.order(db, pid).length < 2;
 }
 
-$('shuffle').onclick = () => apply(() => { const b = RB.shuffle(db, current.id); if (!undo.has(current.id)) undo.set(current.id, b); }, 'Shuffled.');
-$('undo').onclick = () => apply(() => { RB.setOrder(db, current.id, undo.get(current.id)); undo.delete(current.id); }, 'Original order restored.');
+$('shuffle').onclick = () => apply(() => { const b = RB.shuffle(db, current.id); if (!undo.has(current.id)) undo.set(current.id, b); }, 'Shuffled \u2014 new order shown above.');
+$('undo').onclick = () => apply(() => { RB.setOrder(db, current.id, undo.get(current.id)); undo.delete(current.id); }, 'Reverted to the original order.');
 $('back').onclick = () => { renderList(); show('list'); };
 
 $('save').onclick = async () => {
